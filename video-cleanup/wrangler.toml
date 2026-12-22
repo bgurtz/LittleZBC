@@ -1,0 +1,10 @@
+name = "littlezbc-video-cleanup"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+[triggers]
+crons = ["17 * * * *"]
+[vars]
+FIREBASE_PROJECT_ID = "littlezbc"
+[[r2_buckets]]
+binding = "VIDEO_BUCKET"
+bucket_name = "littlezbc-videos"

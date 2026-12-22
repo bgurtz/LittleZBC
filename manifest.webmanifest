@@ -1,0 +1,10 @@
+{
+  "name": "Zephyr Baptist Church",
+  "short_name": "LittleZBC",
+  "description": "Connect with Zephyr Baptist Church in Zephyr, Texas.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f1e8",
+  "theme_color": "#334235",
+  "icons": []
+}

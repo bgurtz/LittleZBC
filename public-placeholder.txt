@@ -1,0 +1,1 @@
+This file is a placeholder. Vite serves the root public files directly; no public assets are required for the initial build.

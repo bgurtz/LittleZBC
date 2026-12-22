@@ -1,0 +1,65 @@
+import {RefreshmentOpportunities} from './ministry-tools';
+import {ArchiveSection} from './lifecycle-tools';
+import {shiftArchived} from './lifecycle';
+import React,{useState,useEffect} from 'react';
+import {HandHeart,ChevronDown,Clock,Users,Check,Printer} from 'lucide-react';
+import {collection,doc,query,where,orderBy,limit,onSnapshot,addDoc,runTransaction,serverTimestamp,updateDoc,Timestamp} from 'firebase/firestore';
+import {db} from './firebase';
+import {formatDate,formatTime} from './schedule';
+import {STATUS_LABELS,activeSignup,signupId,millis,nextReminder,validateShift,allowedVolunteerStatus} from './volunteer';
+function useRows(q,dependencies){
+ const [rows,setRows]=useState([]),[error,setError]=useState('');
+ useEffect(()=>{setRows([]);setError('');if(!q)return;return onSnapshot(q,s=>setRows(s.docs.map(d=>({...d.data(),id:d.id}))),e=>setError(e.message));},dependencies);
+ return {rows,error};
+}
+function useShifts(){return useRows(query(collection(db,'volunteerShifts'),orderBy('startAt','desc'),limit(150)),[]);}
+function ShiftDetails({shift}){return <><h3>{shift.title}</h3><p><Clock size={16}/> {formatDate(shift.date)} · {formatTime(shift.start)} – {formatTime(shift.end)} CT</p>{shift.location&&<p>{shift.location}</p>}{shift.instructions&&<p className="volunteer-instructions">{shift.instructions}</p>}<div className="volunteer-capacity"><Users size={17}/> {shift.taken||0} of {shift.capacity} filled · {Math.max(0,shift.capacity-(shift.taken||0))} available</div>{shift.cancelled&&<span className="cancelled-tag">Cancelled</span>}</>;}
+export async function changeSignup(shift,user,profile,status,isAdmin=false,targetUid=user.uid){
+ const sr=doc(db,'volunteerShifts',shift.id),rr=doc(db,'volunteerSignups',signupId(shift.id,targetUid));
+ await runTransaction(db,async tx=>{
+   const ss=await tx.get(sr),rs=await tx.get(rr);if(!ss.exists())throw new Error('Position not found.');
+   const current=ss.data(),old=rs.exists()?rs.data():null;
+   if(current.cancelled)throw new Error('This position was cancelled.');
+   const now=Date.now();
+   if(!isAdmin&&(!allowedVolunteerStatus(old,status,current.startAt,now)||now>=millis(current.endAt)))throw new Error('This status is no longer available.');
+   if(isAdmin&&(!old||!['here','no_show','cannot_attend','confirmed','running_late','on_my_way'].includes(status)))throw new Error('Select an existing volunteer and attendance status.');
+   if(old?.status===status)return;
+   const delta=Number(activeSignup({status}))-Number(activeSignup(old)),taken=(current.taken||0)+delta;
+   if(taken<0||taken>current.capacity)throw new Error('All available positions are filled.');
+   const reminder=status==='signed_up'?nextReminder(current.startAt,now):['cannot_attend','here','no_show'].includes(status)?null:old?.nextReminderAt?millis(old.nextReminderAt):null;
+   if(delta)tx.update(sr,{taken});
+   if(!old)tx.set(rr,{shiftId:shift.id,uid:targetUid,name:profile.name||'Church member',status,createdAt:serverTimestamp(),updatedAt:serverTimestamp(),nextReminderAt:reminder?Timestamp.fromMillis(reminder):null});
+   else tx.update(rr,{status,updatedAt:serverTimestamp(),nextReminderAt:reminder?Timestamp.fromMillis(reminder):null});
+   if(!isAdmin)tx.set(doc(db,'volunteerAdminNotifications',signupId(shift.id,targetUid)),{shiftId:shift.id,uid:targetUid,status,dueAt:serverTimestamp()});
+ });
+}
+export function VolunteerPage({profile,user,initialMine=false}){
+ const {rows:shifts,error}=useShifts(),{rows:signups,error:signupError}=useRows(query(collection(db,'volunteerSignups'),where('uid','==',user.uid)),[user.uid]);
+ const [busy,setBusy]=useState(''),[message,setMessage]=useState(''),[mine,setMine]=useState(initialMine);
+ const [now,setNow]=useState(Date.now());useEffect(()=>{const t=setInterval(()=>setNow(Date.now()),30000);return()=>clearInterval(t);},[]);
+ const byShift=new Map(signups.map(s=>[s.shiftId,s]));
+ const listed=shifts.filter(s=>(!shiftArchived(s,now))&&(!mine||byShift.has(s.id))).sort((a,b)=>millis(a.startAt)-millis(b.startAt));
+ async function change(s,status){setBusy(s.id);setMessage('');try{await changeSignup(s,user,profile,status);setMessage('Volunteer status saved: '+STATUS_LABELS[status]+'.');}catch(e){setMessage(e.message);}finally{setBusy('');}}
+ return <div className="volunteer-page"><div className="volunteer-controls"><button className={'btn '+(!mine?'btn-dark':'secondary-btn')} onClick={()=>setMine(false)}>All opportunities</button><button className={'btn '+(mine?'btn-dark':'secondary-btn')} onClick={()=>setMine(true)}>My shifts</button></div><p className="muted">Reminders are scheduled for 48 hours, 24 hours, 10 hours, 5 hours and 2 hours before serving. Enable volunteer phone notifications in My profile. Phone delivery requires the scheduled notification worker to be set up.</p>{(error||signupError)&&<p className="field-error">{error||signupError}</p>}{message&&<p role="status" className="account-action-status">{message}</p>}{listed.length?listed.map(s=>{const mine=byShift.get(s.id),open=!s.cancelled&&millis(s.endAt)>now;return <article className="admin-panel volunteer-card" key={s.id}><ShiftDetails shift={s}/>{mine&&<p><b>My status:</b> {STATUS_LABELS[mine.status]}</p>}{open&&<div className="editor-actions">{Object.entries(STATUS_LABELS).filter(([status])=>allowedVolunteerStatus(mine,status,s.startAt,now)&&(status!=='signed_up'||s.taken<s.capacity)).map(([status,label])=><button key={status} className={'btn '+(status==='cannot_attend'?'secondary-btn':'btn-dark')} disabled={!!busy} onClick={()=>change(s,status)}>{status==='signed_up'?'Sign up':status==='confirmed'?'Attending':label}</button>)}</div>}</article>;}):<div className="empty-state"><HandHeart/><b>No matching volunteer shifts yet.</b></div>}<RefreshmentOpportunities user={user} profile={profile} mine={mine}/></div>;
+}
+const empty=()=>({title:'',date:'',start:'',end:'',capacity:1,location:'',instructions:''});
+function VolunteerRoster({shift,user,profile,members,readOnly=false}){
+ const {rows:roster,error}=useRows(query(collection(db,'volunteerSignups'),where('shiftId','==',shift.id)),[shift.id]);
+ const [search,setSearch]=useState(''),[filter,setFilter]=useState('all'),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
+ const name=r=>members.find(m=>m.id===r.uid)?.name||r.name||'Church member';
+ const shown=roster.filter(r=>(filter==='all'||r.status===filter)&&name(r).toLowerCase().includes(search.toLowerCase())).sort((a,b)=>name(a).localeCompare(name(b)));
+ async function mark(r,status){setBusy(true);setMessage('');try{await changeSignup(shift,user,profile,status,true,r.uid);setMessage('Attendance updated.');}catch(e){setMessage(e.message);}finally{setBusy(false);}}
+ function print(){const w=window.open('','_blank','width=700,height=800');if(!w){setMessage('Allow pop-ups to print attendance.');return;}const d=w.document;d.title='Volunteer attendance';const h=d.createElement('h1');h.textContent=shift.title+' – '+formatDate(shift.date);d.body.append(h);for(const r of shown){const p=d.createElement('p');p.textContent=name(r)+' — '+STATUS_LABELS[r.status];d.body.append(p);}w.print();}
+ return <div className="volunteer-roster"><h4><Users size={17}/> Volunteer signups ({roster.length})</h4><p className="muted">{roster.filter(r=>r.status==='here').length} here · {roster.filter(r=>r.status==='confirmed').length} attending · {roster.filter(r=>r.status==='running_late').length} running late · {roster.filter(r=>r.status==='on_my_way').length} on my way</p><div className="help-filters"><label>Search volunteers<input type="search" placeholder="Member name" value={search} onChange={e=>setSearch(e.target.value)}/></label><label>Status<select value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">All statuses</option>{Object.entries(STATUS_LABELS).map(([v,l])=><option key={v} value={v}>{l}</option>)}</select></label></div><button className="btn secondary-btn btn-small" onClick={print}><Printer size={16}/> Print attendance</button>{(message||error)&&<p role="status" className="field-error">{message||error}</p>}{shown.map(r=><div className="volunteer-roster-row" key={r.id}><div><b>{name(r)}</b><span className={'volunteer-status '+r.status}>{STATUS_LABELS[r.status]||r.status}</span></div>{!readOnly&&<select aria-label={'Attendance for '+name(r)} value={r.status} disabled={busy||shift.cancelled} onChange={e=>mark(r,e.target.value)}>{Object.entries(STATUS_LABELS).map(([v,l])=><option key={v} value={v} disabled={!['here','no_show','cannot_attend','confirmed','running_late','on_my_way'].includes(v)&&v!==r.status}>{l}</option>)}</select>}</div>)}{!shown.length&&<p className="muted">{error?'Unable to load signups.':'No matching signups yet.'}</p>}</div>;
+}
+function VolunteerAdminContent({user,profile,members,now}){
+ const {rows:shifts,error}=useShifts(),[draft,setDraft]=useState(empty),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[showForm,setShowForm]=useState(false);
+ const shown=shifts.filter(s=>!shiftArchived(s,now)).sort((a,b)=>millis(a.startAt)-millis(b.startAt));
+ function field(k,v){setDraft(d=>({...d,[k]:v}));}
+ async function create(e){e.preventDefault();setBusy(true);setMessage('');try{const values=validateShift(draft);await addDoc(collection(db,'volunteerShifts'),{...values,taken:0,cancelled:false,createdAt:serverTimestamp(),createdBy:user.uid});setDraft(empty());setShowForm(false);setMessage('Volunteer position published.');}catch(e){setMessage(e.message);}finally{setBusy(false);}}
+ async function cancel(s){if(!window.confirm('Cancel this volunteer shift? Signups will remain in the archive.'))return;setBusy(true);try{await updateDoc(doc(db,'volunteerShifts',s.id),{cancelled:true});setMessage('Shift cancelled.');}catch(e){setMessage(e.message);}finally{setBusy(false);}}
+ return <div className="panel-body"><div className="published-list-heading"><div><h3>Active volunteer shifts</h3><p className="muted">Names and attendance are displayed below each position. Completed and cancelled shifts are in Archives.</p></div><button className="btn btn-dark" onClick={()=>setShowForm(v=>!v)}>{showForm?'Close form':'Add volunteer position'}</button></div>{(message||error)&&<p role="status">{message||error}</p>}{shown.map(s=><article key={s.id} className="published-item volunteer-admin-row"><ShiftDetails shift={s}/><VolunteerRoster shift={s} user={user} profile={profile} members={members}/><button className="btn secondary-btn" disabled={busy} onClick={()=>cancel(s)}>Cancel shift</button></article>)}{!shown.length&&<p className="muted">No active volunteer positions yet.</p>}{showForm&&<form className="stack-form published-form" onSubmit={create}><h3>Create a volunteer position</h3><label>Position / event title<input required maxLength={120} placeholder="Nursery helpers, Sunday greeters…" value={draft.title} onChange={e=>field('title',e.target.value)}/></label><div className="profile-fields"><label>Date<input required type="date" value={draft.date} onChange={e=>field('date',e.target.value)}/></label><label>Volunteers needed<input required type="number" min="1" max="40" value={draft.capacity} onChange={e=>field('capacity',e.target.value)}/></label><label>Start (Central)<input required type="time" value={draft.start} onChange={e=>field('start',e.target.value)}/></label><label>End (Central)<input required type="time" value={draft.end} onChange={e=>field('end',e.target.value)}/></label></div><label>Location<input maxLength={160} value={draft.location} onChange={e=>field('location',e.target.value)}/></label><label>Instructions<textarea maxLength={1000} value={draft.instructions} onChange={e=>field('instructions',e.target.value)}/></label><button className="btn btn-dark" disabled={busy}>Publish volunteer position</button></form>}</div>;
+}
+export function VolunteerAdmin(props){const [open,setOpen]=useState(false);return <details className="admin-panel collapsible-panel" onToggle={e=>setOpen(e.currentTarget.open)}><summary><span className="panel-heading"><HandHeart size={19}/> Volunteer management</span><span className="panel-summary">Positions &amp; names <ChevronDown size={18} className="collapse-icon"/></span></summary>{open&&<VolunteerAdminContent {...props}/>}</details>;}
+function ArchivedShift({shift,user,profile,members}){const [open,setOpen]=useState(false);return <article className="published-item"><ShiftDetails shift={shift}/><button className="btn secondary-btn" onClick={()=>setOpen(v=>!v)}>{open?'Close attendance':'View / print attendance'}</button>{open&&<VolunteerRoster shift={shift} user={user} profile={profile} members={members} readOnly={shift.cancelled}/>}</article>;}
+export function VolunteerArchive({user,profile,members,now}){const {rows:shifts,error}=useRows(query(collection(db,'volunteerShifts'),orderBy('startAt','desc')),[]);return <>{error&&<p className="field-error">{error}</p>}<ArchiveSection title="Volunteer archive" rows={shifts.filter(s=>shiftArchived(s,now))} render={s=><ArchivedShift key={s.id} shift={s} user={user} profile={profile} members={members}/>}/></>;}

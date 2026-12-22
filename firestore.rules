@@ -1,0 +1,1054 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function userDoc() { return get(/databases/$(database)/documents/users/$(request.auth.uid)); }
+    function approved() { return signedIn() && userDoc().data.status == 'approved' && userDoc().data.role in ['member','admin','owner']; }
+    function scheduler() { return signedIn() && userDoc().data.status == 'approved' && userDoc().data.role == 'scheduler'; }
+    function approvedUid(uid) { let p = get(/databases/$(database)/documents/users/$(uid)).data; return p.status == 'approved' && p.role in ['member','admin','owner']; }
+    function admin() { return signedIn() && userDoc().data.status == 'approved' && userDoc().data.role in ['admin', 'owner']; }
+
+    function permitted(key) {
+      return approved() && (admin() || userDoc().data.get('permissions',{}).get(key,false) == true);
+    }
+    function directoryAccess() { return permitted('memberView') || permitted('memberEdit') || permitted('memberApprove'); }
+    function classAssigned(classId) { return approved() && classId is string && classId != '' && classId in userDoc().data.get('classIds',[]); }
+    function classViewer(classId) {
+      return classAssigned(classId) && (permitted('childView') || permitted('childEdit') || permitted('childAttendance') || permitted('childCheckin') || permitted('childEnroll'));
+    }
+    function validStaffAccess(d) {
+      let permissions = d.get('permissions',{});
+      let positions = d.get('positions',[]);
+      let classes = d.get('classIds',[]);
+      return permissions is map && permissions.keys().hasOnly(['memberView','memberEdit','memberApprove','childView','childEdit','childAttendance','childCheckin','childManage','childEnroll','pantryView','pantryManage','pantryReserve','refreshmentManage','refreshmentVolunteer','pantryReports','calendar','fellowship','engagement','specialHours','volunteer','announcements','scripture','churchInfo','content','giving','notifications','communityModerate','helpModerate','prayerModerate'])
+        && permissions.values().hasOnly([true,false])
+        && positions is list && positions.size() <= 5 && positions.hasOnly(['pastor','counselor','teacher','aide','office'])
+        && classes is list && classes.size() <= 12
+        && (!('positions' in d) || d.get('careRole','none') == ('pastor' in positions ? 'pastor' : ('counselor' in positions ? 'counselor' : 'none')));
+    }
+
+    function counselor() { return approved() && userDoc().data.get('careRole','none') in ['counselor','pastor']; }
+    function pastor() { return approved() && userDoc().data.get('careRole','none') == 'pastor'; }
+    function textField(data, key, max) {
+      return data.get(key, '') is string && data.get(key, '').size() <= max;
+    }
+    function validProfile(data) {
+      return data.name is string && data.name.size() > 0 && data.name.size() <= 151
+        && textField(data, 'firstName', 75) && textField(data, 'lastName', 75)
+        && textField(data, 'contactEmail', 254) && textField(data, 'phone', 40)
+        && textField(data, 'address', 160) && textField(data, 'address2', 100)
+        && textField(data, 'city', 80) && textField(data, 'state', 40)
+        && textField(data, 'zip', 20)
+        && data.get('preferredContact', 'email') in ['email','phone','text','none'];
+    }
+    function canEditProfile(uid) {
+      return signedIn() && resource.data.status in ['approved','pending','suspended'] && (request.auth.uid == uid || admin() || (permitted('memberEdit') && resource.data.role == 'member'));
+    }
+    function contactFieldsOnly() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['name','firstName','lastName','contactEmail','phone','address','address2','city','state','zip','preferredContact']);
+    }
+    match /users/{uid} {
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.role == 'member'
+        && request.resource.data.status == 'pending'
+        && request.resource.data.get('careRole','none') == 'none'
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.keys().hasOnly(['name','email','role','status','createdAt','phone','firstName','lastName','contactEmail','address','address2','city','state','zip','preferredContact','careRole'])
+        && validProfile(request.resource.data);
+      allow get: if signedIn() && (request.auth.uid == uid || admin() || (directoryAccess() && resource.data.role in ['member','admin','owner']));
+      allow list: if admin();
+      allow list: if directoryAccess() && resource.data.role in ['member','admin','owner'];
+
+      // Contact fields may be edited without changing permissions or sign-in identity.
+      allow update: if (canEditProfile(uid) && contactFieldsOnly() && validProfile(request.resource.data))
+        // Approved admins may approve a pending member.
+        || (permitted('memberApprove') && request.auth.uid != uid && resource.data.role == 'member'
+          && resource.data.status == 'pending' && request.resource.data.status == 'approved'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']))
+        // Account type and confidential care designation can be changed atomically.
+        || (admin() && request.auth.uid != uid && resource.data.status == 'approved'
+          && ((resource.data.role in ['member','admin'] && request.resource.data.role in ['member','admin'])
+            || (resource.data.role == 'owner' && request.resource.data.role == 'owner'))
+          && request.resource.data.get('careRole','none') in ['none','counselor','pastor']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role','careRole','positions','permissions','classIds'])
+          && validStaffAccess(request.resource.data))
+        // Suspend/reactivate normal accounts. Deletion staged irreversibly before
+        // the trusted server deletes Firebase Auth and clears personal data.
+        || (admin() && request.auth.uid != uid && resource.data.role in ['member','admin']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+          && ((resource.data.status == 'approved' && request.resource.data.status == 'suspended')
+            || (resource.data.status == 'suspended' && request.resource.data.status == 'approved')
+            || (resource.data.status in ['approved','pending','suspended'] && request.resource.data.status == 'deleting')))
+        || (admin() && request.auth.uid != uid && resource.data.role in ['member','admin']
+          && resource.data.status == 'deleting' && request.resource.data.keys().hasOnly(['name','role','status','deletedAt'])
+          && request.resource.data.name == 'Deleted member' && request.resource.data.role == 'member'
+          && request.resource.data.status == 'deleted' && request.resource.data.deletedAt == request.time);
+      // Never delete the profile by itself: old auth tokens and existing
+      // sessions must remain blocked by the tombstone.
+
+    }
+
+    // One device registration owned by an approved member. Tokens never appear
+    // in public event/announcement data. The notification sender reads with the
+    // approved administrator’s Firebase ID token, not a broad Firestore IAM key.
+    match /pushDevices/{id} {
+      function validDevice() {
+        let d = request.resource.data;
+        return d.keys().hasAll(['uid','token','preferences','updatedAt'])
+          && d.keys().hasOnly(['uid','token','preferences','updatedAt'])
+          && d.uid == request.auth.uid
+          && id.matches('^[0-9a-f]{64}$')
+          && d.token is string && d.token.size() >= 20 && d.token.size() <= 4096
+          && d.preferences is map
+          && d.preferences.keys().hasAll(['announcement','hours','event'])
+          && d.preferences.keys().hasOnly(['announcement','hours','event','volunteer','message','community','help','volunteerAdmin'])
+          && d.preferences.get('volunteerAdmin',false) is bool
+          && (!d.preferences.get('volunteerAdmin',false) || admin())
+          && d.preferences.get('volunteer',false) is bool && d.preferences.get('message',false) is bool && d.preferences.get('community',false) is bool && d.preferences.get('help',false) is bool
+          && d.preferences.announcement is bool && d.preferences.hours is bool && d.preferences.event is bool
+          && d.updatedAt == request.time;
+      }
+      allow get: if signedIn() && (resource.data.uid == request.auth.uid || admin());
+      allow list: if admin() || scheduler();
+      allow create: if approved() && validDevice();
+      allow update: if approved() && resource.data.uid == request.auth.uid && validDevice();
+      allow delete: if signedIn() && (resource.data.uid == request.auth.uid
+        || (admin() && get(/databases/$(database)/documents/users/$(resource.data.uid)).data.status in ['deleting','deleted']));
+    }
+
+    match /events/{id} {
+      allow read: if true;
+      allow create, update, delete: if permitted('calendar');
+
+      // Attendee responses are NEVER stored on the publicly readable event.
+      match /occurrences/{date}/rsvps/{uid} {
+        function eventDoc() {
+          return get(/databases/$(database)/documents/events/$(id));
+        }
+        function openRsvp() {
+          let e = eventDoc().data;
+          return e.get('rsvpEnabled', false) == true
+            && e.get('cancelled', false) == false
+            && e.get('occurrenceDates', []) is list
+            && date in e.get('occurrenceDates', [])
+            && e.get('rsvpCloseAt', {}).get(date, request.time) is timestamp
+            && request.time < e.get('rsvpCloseAt', {}).get(date, request.time)
+            && !(date in e.get('cancelledDates', []));
+        }
+        function validRsvp() {
+          let d = request.resource.data;
+          return d.keys().hasAll(['status','partySize','adults','children','updatedAt'])
+            && d.keys().hasOnly(['status','partySize','adults','children','updatedAt'])
+            && d.status in ['going','maybe','declined']
+            && d.partySize is int && d.adults is int && d.children is int
+            && d.adults >= 0 && d.children >= 0 && d.partySize == d.adults + d.children
+            && ((d.status == 'declined' && d.partySize == 0)
+              || (d.status in ['going','maybe'] && d.partySize >= 1 && d.partySize <= 20))
+            && d.updatedAt == request.time;
+        }
+        allow get: if approved() && (request.auth.uid == uid || permitted('calendar'));
+        allow list: if permitted('calendar');
+        allow create, update: if approved() && request.auth.uid == uid
+          && date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+          && openRsvp() && validRsvp();
+        allow delete: if approved() && request.auth.uid == uid;
+      }
+    }
+    match /announcements/{id} {
+      allow read: if true;
+      allow create, update, delete: if permitted('announcements');
+    }
+    match /posts/{id} {
+      function validPhoto(p) {
+        return p is map && p.keys().hasOnly(['src','alt'])
+          && p.src is string && p.src.size() <= 215000
+          && p.alt is string && p.alt.size() > 0 && p.alt.size() <= 160;
+      }
+      function validPost(d) {
+        let photos = d.get('photos', []);
+        return d.body is string && d.body.size() <= 1500
+          && photos is list && photos.size() <= 2
+          && (d.body.size() > 0 || photos.size() > 0)
+          && (photos.size() < 1 || validPhoto(photos[0]))
+          && (photos.size() < 2 || validPhoto(photos[1]));
+      }
+      function activePost() {
+        return exists(/databases/$(database)/documents/posts/$(id));
+      }
+      allow read: if approved();
+      allow create: if approved()
+        && request.resource.data.keys().hasAll(['body','photos','createdBy','authorName','createdAt'])
+        && request.resource.data.keys().hasOnly(['body','photos','createdBy','authorName','createdAt','wallUid'])
+        && (request.resource.data.get('wallUid',request.auth.uid) == request.auth.uid || (request.resource.data.wallUid is string && exists(/databases/$(database)/documents/socialProfiles/$(request.resource.data.wallUid))))
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.authorName == userDoc().data.name
+        && request.resource.data.createdAt == request.time && validPost(request.resource.data);
+      allow update: if approved() && resource.data.createdBy == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['body','photos','updatedAt'])
+        && request.resource.data.updatedAt == request.time && validPost(request.resource.data);
+      allow delete: if permitted('communityModerate') || (approved() && (resource.data.createdBy == request.auth.uid || resource.data.get('wallUid','') == request.auth.uid));
+
+      match /reactions/{uid} {
+        function validReaction() {
+          return request.resource.data.keys().hasAll(['kind','updatedAt'])
+            && request.resource.data.keys().hasOnly(['kind','updatedAt','authorName'])
+            && (!('authorName' in request.resource.data) || request.resource.data.authorName == userDoc().data.name)
+            && request.resource.data.kind in ['like','love','praying']
+            && request.resource.data.updatedAt == request.time;
+        }
+        allow read: if approved() && activePost();
+        allow create, update: if approved() && activePost() && request.auth.uid == uid && validReaction();
+        allow delete: if approved() && activePost() && request.auth.uid == uid;
+      }
+      match /comments/{commentId} {
+        function validComment() {
+          return request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 500;
+        }
+        allow read: if approved() && activePost();
+        allow create: if approved() && activePost() && validComment()
+          && request.resource.data.keys().hasAll(['body','createdBy','authorName','createdAt'])
+          && request.resource.data.keys().hasOnly(['body','createdBy','authorName','createdAt'])
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.authorName == userDoc().data.name && request.resource.data.createdAt == request.time;
+        allow update: if approved() && activePost() && resource.data.createdBy == request.auth.uid && validComment()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['body','updatedAt'])
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if approved() && activePost() && (permitted('communityModerate') || resource.data.createdBy == request.auth.uid);
+      }
+    }
+    match /prayerRequests/{id} {
+      // Legacy requests were submitted under the older, admin-only form.
+      // Do not expose them to members without the author's consent.
+      function readablePrayer(d) {
+        return (approved() && d.get('category','') == 'regular')
+          || (counselor() && d.get('category','') == 'counseling')
+          || (pastor() && (d.get('category','') == 'pastor' || d.get('private',null) in [true,false]));
+      }
+      function managePrayer() {
+        return readablePrayer(resource.data)
+          && ((resource.data.get('category','') == 'regular' && (permitted('prayerModerate') || (approved() && resource.data.createdBy == request.auth.uid)))
+            || (resource.data.get('category','') == 'counseling' && counselor())
+            || (pastor() && (resource.data.get('category','') == 'pastor' || resource.data.get('private',null) in [true,false])));
+      }
+      allow read: if approved() && resource.data.category == 'regular';
+      allow read: if counselor() && resource.data.category == 'counseling';
+      allow read: if pastor() && resource.data.category == 'pastor';
+      allow read: if pastor() && resource.data.private in [true,false];
+      allow create: if approved() && request.resource.data.keys().hasAll(['category','request','createdBy','authorName','createdAt','status'])
+        && request.resource.data.keys().hasOnly(['category','request','createdBy','authorName','createdAt','status'])
+        && request.resource.data.category in ['regular','counseling','pastor']
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.authorName == userDoc().data.name
+        && request.resource.data.createdAt == request.time && request.resource.data.status == 'open'
+        && request.resource.data.request is string && request.resource.data.request.size() > 0 && request.resource.data.request.size() <= 1200;
+      allow update: if managePrayer()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && (request.resource.data.status in ['open','archived'] || (resource.data.get('category','') == 'regular' && request.resource.data.status == 'answered'));
+      function prayerMark(uid) { return /databases/$(database)/documents/prayerRequests/$(id)/prayers/$(uid); }
+      function prayerParent() { return /databases/$(database)/documents/prayerRequests/$(id); }
+      function prayerOpen(d) { return d.get('category','') == 'regular' && d.status in ['open','answered']; }
+      allow update: if approved() && prayerOpen(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['prayedCount','prayerUpdatedAt'])
+        && request.resource.data.prayerUpdatedAt == request.time
+        && request.resource.data.prayedCount is int && request.resource.data.prayedCount >= 0
+        && ((!exists(prayerMark(request.auth.uid)) && existsAfter(prayerMark(request.auth.uid))
+           && request.resource.data.prayedCount == resource.data.get('prayedCount',0) + 1)
+           || (exists(prayerMark(request.auth.uid)) && !existsAfter(prayerMark(request.auth.uid))
+           && request.resource.data.prayedCount == resource.data.get('prayedCount',0) - 1));
+      allow delete: if managePrayer();
+      match /prayers/{uid} {
+        function parentChanged(delta) {
+          return prayerOpen(get(prayerParent()).data)
+            && getAfter(prayerParent()).data.prayerUpdatedAt == request.time
+            && getAfter(prayerParent()).data.prayedCount == get(prayerParent()).data.get('prayedCount',0) + delta;
+        }
+        allow get: if approved() && request.auth.uid == uid && prayerOpen(get(prayerParent()).data);
+        allow create: if approved() && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['createdAt']) && request.resource.data.createdAt == request.time
+          && parentChanged(1);
+        allow delete: if approved() && request.auth.uid == uid && parentChanged(-1);
+      }
+    }
+    // Social profiles contain no phone, email or street address.
+    match /socialProfiles/{uid} {
+      allow read: if approved();
+      allow create, update: if approved() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['displayName','bio','avatar','updatedAt'])
+        && request.resource.data.displayName == userDoc().data.name
+        && textField(request.resource.data,'bio',500)
+        && request.resource.data.avatar is string && request.resource.data.avatar.size() <= 215000
+        && (request.resource.data.avatar == '' || request.resource.data.avatar.matches('^data:image/jpeg;base64,[A-Za-z0-9+/=]+$'))
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if approved() && (request.auth.uid == uid || (admin() && get(/databases/$(database)/documents/users/$(uid)).data.status in ['deleting','deleted']));
+    }
+    function participant(f) { return request.auth.uid in [f.fromUid,f.toUid]; }
+    function acceptedFriend(f) { return f.status == 'accepted'; }
+    match /friendships/{id} {
+      allow get: if (approved() && participant(resource.data)) || scheduler();
+      allow list: if approved() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow create: if approved() && request.resource.data.keys().hasOnly(['fromUid','toUid','status','createdAt'])
+        && request.resource.data.fromUid == request.auth.uid
+        && request.resource.data.toUid is string && request.resource.data.toUid != request.auth.uid
+        && (id == request.resource.data.fromUid + '_' + request.resource.data.toUid || id == request.resource.data.toUid + '_' + request.resource.data.fromUid)
+        && approvedUid(request.resource.data.toUid) && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time;
+      allow update: if approved() && resource.data.toUid == request.auth.uid
+        && resource.data.status == 'pending' && request.resource.data.status == 'accepted'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
+      allow delete: if approved() && participant(resource.data);
+      match /messages/{messageId} {
+        function friend() { return get(/databases/$(database)/documents/friendships/$(id)).data; }
+        allow read: if approved() && participant(friend()) && acceptedFriend(friend());
+        allow create: if approved() && participant(friend()) && acceptedFriend(friend())
+          && request.resource.data.keys().hasOnly(['fromUid','toUid','body','createdAt'])
+          && request.resource.data.fromUid == request.auth.uid
+          && request.resource.data.toUid in [friend().fromUid,friend().toUid]
+          && request.resource.data.toUid != request.auth.uid
+          && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 1500
+          && request.resource.data.createdAt == request.time;
+      }
+    }
+    match /messageNotifications/{id} {
+      function validNotification(d) {
+        let f = get(/databases/$(database)/documents/friendships/$(d.friendId)).data;
+        let m = getAfter(/databases/$(database)/documents/friendships/$(d.friendId)/messages/$(d.messageId)).data;
+        return d.keys().hasOnly(['friendId','messageId','fromUid','uid','dueAt'])
+          && d.fromUid == request.auth.uid && d.uid != request.auth.uid
+          && id == d.friendId + '_' + request.auth.uid
+          && participant(f) && acceptedFriend(f) && d.uid in [f.fromUid,f.toUid]
+          && m.fromUid == request.auth.uid && m.toUid == d.uid && m.createdAt == request.time
+          && d.dueAt == request.time;
+      }
+      allow create, update: if approved() && validNotification(request.resource.data);
+      allow read, delete: if scheduler();
+    }
+    // One coalesced job per post author. Queue writes are valid only when the
+    // same atomic batch creates a comment or adds/changes a reaction on their post.
+    // The scheduler never reads private posts, comments or reaction lists.
+    match /communityNotifications/{uid} {
+      function validReactionActivity(d) {
+        let path = /databases/$(database)/documents/posts/$(d.postId)/reactions/$(request.auth.uid);
+        return d.activityId == request.auth.uid && existsAfter(path)
+          && getAfter(path).data.updatedAt == request.time
+          && (!exists(path) || get(path).data.kind != getAfter(path).data.kind);
+      }
+      function validCommentActivity(d) {
+        let path = /databases/$(database)/documents/posts/$(d.postId)/comments/$(d.activityId);
+        return !exists(path) && existsAfter(path)
+          && getAfter(path).data.createdBy == request.auth.uid
+          && getAfter(path).data.createdAt == request.time;
+      }
+      function validCommunityJob(d) {
+        let post = get(/databases/$(database)/documents/posts/$(d.postId)).data;
+        return d.keys().hasAll(['uid','actorUid','postId','kind','activityId','dueAt'])
+          && d.keys().hasOnly(['uid','actorUid','postId','kind','activityId','dueAt'])
+          && d.uid == uid && d.uid == post.createdBy && d.uid != request.auth.uid
+          && d.actorUid == request.auth.uid && d.dueAt == request.time
+          && ((d.kind == 'reaction' && validReactionActivity(d))
+            || (d.kind == 'comment' && validCommentActivity(d)));
+      }
+      allow create, update: if approved() && validCommunityJob(request.resource.data);
+      allow read, delete: if scheduler();
+    }
+    // Helping Hands and Give & Share. Public board data is member-only;
+    // response notes and coordination messages are participant-only.
+    function helpListing(id) { return get(/databases/$(database)/documents/helpListings/$(id)).data; }
+    function helpParticipant(d) { return d.ownerUid == request.auth.uid || d.respondentUid == request.auth.uid; }
+    function listingUnexpired(d) {
+      return d.get('expiresAt',null) is timestamp ? request.time < d.expiresAt
+        : (d.status != 'expired' && request.time < d.createdAt + duration.value(30,'d'));
+    }
+    match /helpListings/{id} {
+      function validHelpPhoto(p) {
+        return p is map && p.keys().hasOnly(['src','alt'])
+          && p.src is string && p.src.size() <= 215000
+          && p.alt is string && p.alt.size() > 0 && p.alt.size() <= 160;
+      }
+      function validListing(d) {
+        return d.keys().hasAll(['kind','title','description','availability','category','adultConfirmed','notifyRequested','photos','createdBy','authorName','status','createdAt','updatedAt'])
+          && d.keys().hasOnly(['kind','title','description','availability','category','adultConfirmed','notifyRequested','photos','createdBy','authorName','status','createdAt','updatedAt','expiryDays','expiresAt'])
+          && d.kind in ['request','offer','give','wanted']
+          && ((d.kind in ['request','offer'] && d.category in ['Yard work','Home repairs','Transportation','Meals','Moving assistance','Technology','Shopping & errands','Tutoring','Babysitting','Other'])
+            || (d.kind in ['give','wanted'] && d.category in ['Clothing','Furniture','Tools','Appliances','School supplies','Garden produce','Toys & games','Bicycles','Other']))
+          && d.title is string && d.title.size() > 0 && d.title.size() <= 120
+          && d.description is string && d.description.size() > 0 && d.description.size() <= 1200
+          && textField(d,'availability',120) && d.notifyRequested is bool
+          && d.adultConfirmed is bool && (d.category != 'Babysitting' || d.adultConfirmed == true)
+          && d.photos is list && d.photos.size() <= 1
+          && (d.photos.size() == 0 || (d.kind == 'give' && validHelpPhoto(d.photos[0])))
+          && d.status in ['open','fulfilled','closed','hidden']
+          && d.updatedAt == request.time;
+      }
+      function validExpiry(d) {
+        return d.expiryDays in [3,7,10,30] && d.expiresAt is timestamp
+          && d.expiresAt >= request.time + duration.value(d.expiryDays,'d') - duration.value(5,'m')
+          && d.expiresAt <= request.time + duration.value(d.expiryDays,'d') + duration.value(5,'m');
+      }
+      function hasResponse() {
+        let key = id + '_' + request.auth.uid;
+        return exists(/databases/$(database)/documents/helpResponses/$(key));
+      }
+      allow get: if approved() && (resource.data.status == 'open' || resource.data.createdBy == request.auth.uid
+        || permitted('helpModerate') || (resource.data.status in ['fulfilled','closed','expired'] && hasResponse()));
+      // Queries must constrain exactly one of the allowed paths.
+      allow list: if approved() && resource.data.status == 'open';
+      allow list: if approved() && resource.data.createdBy == request.auth.uid;
+      allow list: if permitted('helpModerate') || scheduler();
+      allow create: if approved() && validListing(request.resource.data)
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.authorName == userDoc().data.name
+        && request.resource.data.status == 'open' && request.resource.data.createdAt == request.time && validExpiry(request.resource.data);
+      allow update: if approved() && validListing(request.resource.data) && (
+        (resource.data.createdBy == request.auth.uid && resource.data.status == 'open' && listingUnexpired(resource.data)
+          && ((request.resource.data.status == 'open'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title','description','availability','adultConfirmed','notifyRequested','photos','updatedAt']))
+          || (request.resource.data.status in ['fulfilled','closed','expired']
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt']))))
+        || (permitted('helpModerate') && (
+          ((request.resource.data.status == 'hidden' || (resource.data.status == 'hidden' && request.resource.data.status == 'open' && listingUnexpired(resource.data)))
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt']))
+          || (request.resource.data.notifyRequested == false
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['notifyRequested','updatedAt']))
+        ))
+      );
+      // Legacy advertisements receive the original creation time + 30 days.
+      allow update: if permitted('helpModerate') && !('expiresAt' in resource.data) && resource.data.createdAt is timestamp
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['expiryDays','expiresAt'])
+        && request.resource.data.expiryDays == 30 && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt >= resource.data.createdAt + duration.value(30,'d') - duration.value(1,'m')
+        && request.resource.data.expiresAt <= resource.data.createdAt + duration.value(30,'d') + duration.value(1,'m');
+      // Expired ads are reduced to a tombstone. No photos or ad content remain.
+      // No scheduler access to response notes or private coordination.
+      allow update: if scheduler() && resource.data.expiresAt is timestamp && resource.data.expiresAt <= request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','title','description','availability','photos','notifyRequested','expiresAt','expiredAt'])
+        && request.resource.data.status == 'expired' && request.resource.data.title == 'Expired advertisement'
+        && request.resource.data.description == '' && request.resource.data.availability == ''
+        && request.resource.data.photos == [] && request.resource.data.notifyRequested == false
+        && request.resource.data.expiresAt == null && request.resource.data.expiredAt == resource.data.expiresAt;
+    }
+    match /helpResponses/{id} {
+      function validResponse(d) {
+        let l = helpListing(d.listingId);
+        return d.keys().hasAll(['listingId','ownerUid','respondentUid','respondentName','note','adultConfirmed','status','createdAt','updatedAt'])
+          && d.keys().hasOnly(['listingId','ownerUid','respondentUid','respondentName','note','adultConfirmed','status','createdAt','updatedAt'])
+          && id == d.listingId + '_' + d.respondentUid && d.ownerUid == l.createdBy && d.ownerUid != d.respondentUid
+          && d.respondentName is string && d.respondentName.size() <= 151
+          && textField(d,'note',500) && d.adultConfirmed is bool
+          && (l.category != 'Babysitting' || d.adultConfirmed == true)
+          && l.status == 'open' && listingUnexpired(l) && d.updatedAt == request.time;
+      }
+      allow get: if approved() && helpParticipant(resource.data);
+      allow list: if approved() && resource.data.ownerUid == request.auth.uid;
+      allow list: if approved() && resource.data.respondentUid == request.auth.uid;
+      allow create: if approved() && validResponse(request.resource.data)
+        && request.resource.data.respondentUid == request.auth.uid
+        && request.resource.data.respondentName == userDoc().data.name
+        && request.resource.data.status == 'pending' && request.resource.data.createdAt == request.time;
+      allow update: if approved() && validResponse(request.resource.data) && (
+        (request.auth.uid == resource.data.ownerUid
+          && ((resource.data.status == 'pending' && request.resource.data.status in ['accepted','declined'])
+            || (resource.data.status == 'accepted' && request.resource.data.status == 'declined'))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt']))
+        || (request.auth.uid == resource.data.respondentUid
+          && resource.data.status in ['pending','accepted'] && request.resource.data.status == 'withdrawn'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt']))
+        || (request.auth.uid == resource.data.respondentUid
+          && resource.data.status == 'withdrawn' && request.resource.data.status == 'pending'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','note','adultConfirmed','updatedAt']))
+      );
+      match /messages/{messageId} {
+        function response() { return get(/databases/$(database)/documents/helpResponses/$(id)).data; }
+        function canReadThread() {
+          let r = response();
+          return approved() && helpParticipant(r) && r.status == 'accepted' && helpListing(r.listingId).status in ['open','fulfilled','closed'] && listingUnexpired(helpListing(r.listingId));
+        }
+        allow read: if canReadThread();
+        allow create: if canReadThread() && helpListing(response().listingId).status == 'open'
+          && request.resource.data.keys().hasOnly(['fromUid','body','createdAt'])
+          && request.resource.data.fromUid == request.auth.uid
+          && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 1000
+          && request.resource.data.createdAt == request.time;
+      }
+    }
+    // A coalesced, generic alert for the other participant only. The proof
+    // must be an actual response/status change/message in the same batch.
+    match /helpNotifications/{uid} {
+      function responseJob(d,r,path) {
+        return d.activityId == d.responseId && r.updatedAt == request.time
+          && (!exists(path) || get(path).data.status != r.status)
+          && ((d.kind == 'response' && d.actorUid == r.respondentUid && r.status == 'pending')
+            || (d.kind == 'decision' && exists(path) && r.status in ['accepted','declined','withdrawn']));
+      }
+      function messageJob(d,r) {
+        let p = /databases/$(database)/documents/helpResponses/$(d.responseId)/messages/$(d.activityId);
+        return r.status == 'accepted' && !exists(p) && existsAfter(p)
+          && getAfter(p).data.fromUid == request.auth.uid && getAfter(p).data.createdAt == request.time;
+      }
+      function validHelpJob(d) {
+        let path = /databases/$(database)/documents/helpResponses/$(d.responseId);
+        let r = getAfter(path).data;
+        return d.keys().hasAll(['uid','actorUid','responseId','listingId','kind','activityId','dueAt'])
+          && d.keys().hasOnly(['uid','actorUid','responseId','listingId','kind','activityId','dueAt'])
+          && d.uid == uid && d.actorUid == request.auth.uid && d.uid != d.actorUid
+          && d.listingId == r.listingId && helpParticipant(r) && d.uid in [r.ownerUid,r.respondentUid]
+          && d.dueAt == request.time
+          && ((d.kind in ['response','decision'] && responseJob(d,r,path))
+            || (d.kind == 'message' && messageJob(d,r)));
+      }
+      allow create, update: if approved() && validHelpJob(request.resource.data);
+      allow read, delete: if scheduler();
+    }
+
+    function activeVolunteer(d) { return d.status in ['signed_up','confirmed','running_late','on_my_way','here','no_show']; }
+    function countVolunteer(d) { return activeVolunteer(d) ? 1 : 0; }
+    function volunteerDelta(shiftId) {
+      let id = shiftId + '_' + request.auth.uid;
+      let path = /databases/$(database)/documents/volunteerSignups/$(id);
+      let before = exists(path) ? countVolunteer(get(path).data) : 0;
+      return existsAfter(path) && getAfter(path).data.uid == request.auth.uid
+        && request.resource.data.taken == resource.data.taken + countVolunteer(getAfter(path).data) - before;
+    }
+    match /volunteerShifts/{id} {
+      function validShift(d) {
+        return d.title is string && d.title.size() > 0 && d.title.size() <= 120
+          && d.capacity is int && d.capacity >= 1 && d.capacity <= 40
+          && d.taken is int && d.taken >= 0 && d.taken <= d.capacity
+          && d.startAt is timestamp && d.endAt is timestamp && d.startAt < d.endAt
+          && d.cancelled is bool && textField(d,'location',160) && textField(d,'instructions',1000);
+      }
+      allow read: if approved() || scheduler();
+      allow create: if permitted('volunteer') && validShift(request.resource.data)
+        && request.resource.data.keys().hasOnly(['title','capacity','date','start','end','startAt','endAt','location','instructions','taken','cancelled','createdAt','createdBy'])
+        && request.resource.data.taken == 0 && request.resource.data.cancelled == false
+        && request.resource.data.startAt > request.time && request.resource.data.createdAt == request.time && request.resource.data.createdBy == request.auth.uid;
+      allow update: if validShift(request.resource.data)
+        && ((permitted('volunteer') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['taken','cancelled']))
+          || (approved() && resource.data.cancelled == false && request.time < resource.data.endAt
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['taken']) && volunteerDelta(id)));
+    }
+    match /volunteerSignups/{id} {
+      function shift(d) { return get(/databases/$(database)/documents/volunteerShifts/$(d.shiftId)).data; }
+      function validReminder(d) {
+        let start = shift(d).startAt;
+        return d.nextReminderAt == null || (d.nextReminderAt is timestamp
+          && d.nextReminderAt in [start-duration.value(2880,'m'),start-duration.value(1440,'m'),start-duration.value(600,'m'),start-duration.value(300,'m'),start-duration.value(120,'m')]);
+      }
+      function countMatches(d,before) {
+        return getAfter(/databases/$(database)/documents/volunteerShifts/$(d.shiftId)).data.taken
+          == shift(d).taken + countVolunteer(d) - before;
+      }
+      function openShift(d) { return shift(d).cancelled == false && request.time < shift(d).endAt; }
+      function memberTransition(d) {
+        let start = shift(d).startAt;
+        return (d.status == 'signed_up' && !activeVolunteer(resource.data) && request.time < start)
+          || (d.status == 'confirmed' && resource.data.status == 'signed_up' && request.time < start)
+          || (d.status in ['running_late','on_my_way','here'] && resource.data.status in ['signed_up','confirmed','running_late','on_my_way'] && d.status != resource.data.status && request.time >= start-duration.value(120,'m'))
+          || (d.status == 'cannot_attend' && resource.data.status in ['signed_up','confirmed','running_late','on_my_way']);
+      }
+      allow get: if (approved() && (permitted('volunteer') || (resource == null && id.matches("^.+_" + request.auth.uid + "$")) || (resource != null && resource.data.uid == request.auth.uid))) || scheduler();
+      allow list: if (approved() && (resource.data.uid == request.auth.uid || permitted('volunteer'))) || scheduler();
+      allow create: if approved() && request.resource.data.uid == request.auth.uid
+        && id == request.resource.data.shiftId + '_' + request.auth.uid
+        && request.resource.data.keys().hasOnly(['shiftId','uid','name','status','createdAt','updatedAt','nextReminderAt'])
+        && request.resource.data.name == userDoc().data.name && request.resource.data.status == 'signed_up'
+        && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time
+        && openShift(request.resource.data) && request.time < shift(request.resource.data).startAt
+        && validReminder(request.resource.data) && countMatches(request.resource.data,0);
+      allow update: if ((approved()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt','nextReminderAt'])
+          && request.resource.data.updatedAt == request.time && validReminder(request.resource.data)
+          && countMatches(request.resource.data,countVolunteer(resource.data))
+          && ((resource.data.uid == request.auth.uid && openShift(resource.data) && memberTransition(request.resource.data))
+            || (permitted('volunteer') && shift(resource.data).cancelled == false && request.resource.data.status in ['here','no_show','cannot_attend','confirmed','running_late','on_my_way'])))
+        || (admin() && get(/databases/$(database)/documents/users/$(resource.data.uid)).data.status in ['deleting','deleted']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']) && request.resource.data.name == 'Deleted member')
+        || (scheduler() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nextReminderAt']) && validReminder(request.resource.data)
+          && (request.resource.data.nextReminderAt == null || request.resource.data.nextReminderAt > resource.data.nextReminderAt)));
+    }
+    // Coalesced admin alert; proof requires a genuine self-signup/status
+    // change in the same atomic write. Scheduler verifies admin recipients.
+    match /volunteerAdminNotifications/{id} {
+      function validStatusJob(d) {
+        let p = /databases/$(database)/documents/volunteerSignups/$(id);
+        let r = getAfter(p).data;
+        return d.keys().hasAll(['shiftId','uid','status','dueAt'])
+          && d.keys().hasOnly(['shiftId','uid','status','dueAt'])
+          && d.uid == request.auth.uid && id == d.shiftId + '_' + d.uid
+          && r.uid == d.uid && r.shiftId == d.shiftId && r.status == d.status
+          && d.status in ['signed_up','confirmed','running_late','on_my_way','here','cannot_attend']
+          && d.dueAt == request.time && r.updatedAt == request.time
+          && (!exists(p) || get(p).data.status != r.status);
+      }
+      allow create, update: if approved() && validStatusJob(request.resource.data);
+      allow read, delete: if scheduler();
+    }
+    match /adminNotificationEligibility/{uid} {
+      allow get: if scheduler() && approvedUid(uid)
+        && get(/databases/$(database)/documents/users/$(uid)).data.role in ['admin','owner'];
+    }
+    // Scheduler gets an approval-only probe at a deliberately nonexistent document.
+    // It uses the HTTP status (404 = approved, 403 = not approved), never profile fields.
+    match /notificationEligibility/{uid} {
+      allow get: if scheduler() && approvedUid(uid);
+    }
+    match /siteSettings/{id} {
+      allow read: if true;
+      allow write: if admin();
+      allow create: if id == 'public' && permitted('churchInfo') && request.resource.data.keys().hasOnly(['churchInfo']);
+      allow create: if id == 'public' && permitted('specialHours') && request.resource.data.keys().hasOnly(['specialHours']);
+      allow create: if id == 'public' && permitted('content') && request.resource.data.keys().hasOnly(['content']);
+      allow create: if id == 'public' && permitted('scripture') && request.resource.data.keys().hasOnly(['scripture']);
+      allow create: if id == 'public' && permitted('engagement') && request.resource.data.keys().hasOnly(['engagement']) && validEngagement(request.resource.data.engagement);
+      allow update: if id == 'public' && permitted('engagement') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['engagement']) && validEngagement(request.resource.data.engagement);
+      allow create: if id == 'public' && permitted('giving') && request.resource.data.keys().hasOnly(['giving']);
+      allow update: if id == 'public' && permitted('churchInfo') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['churchInfo']);
+      allow update: if id == 'public' && permitted('specialHours') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['specialHours']);
+      allow update: if id == 'public' && permitted('content') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['content']);
+      allow update: if id == 'public' && permitted('scripture') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['scripture']);
+      allow update: if id == 'public' && permitted('giving') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['giving']);
+    }
+    // Children's ministry: no records are public, never included in community
+    // profiles, and no scheduler or push credential has access.
+    match /ministryClasses/{id} {
+      function validClass(d) {
+        return d.keys().hasOnly(['name','description','active','createdAt','updatedAt','days','start','end','location','ages','capacity'])
+          && d.keys().hasAll(['name','description','active','createdAt','updatedAt'])
+          && d.name is string && d.name.size() > 0 && d.name.size() <= 100
+          && textField(d,'description',300) && d.active is bool && d.updatedAt == request.time
+          && d.get('days',[]) is list && d.get('days',[]).size() <= 7
+          && d.get('days',[]).hasOnly(['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'])
+          && textField(d,'start',5) && textField(d,'end',5)
+          && ((d.get('start','') == '' && d.get('end','') == '' && d.get('days',[]).size() == 0)
+            || (d.get('days',[]).size() > 0 && d.start.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$') && d.end.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$') && int(d.start.split(':')[0]) * 60 + int(d.start.split(':')[1]) < int(d.end.split(':')[0]) * 60 + int(d.end.split(':')[1])))
+          && textField(d,'location',120) && textField(d,'ages',60) && d.get('capacity',0) is int && d.get('capacity',0) >= 0 && d.get('capacity',0) <= 100;
+      }
+      allow read: if approved();
+      allow create: if permitted('childManage') && validClass(request.resource.data) && request.resource.data.createdAt == request.time;
+      allow update: if permitted('childManage') && validClass(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','description','active','updatedAt','days','start','end','location','ages','capacity']);
+    }
+    match /children/{id} {
+      function guardian(d) { return approved() && request.auth.uid in d.guardianUids; }
+      function childRead(d) { return permitted('childManage') || guardian(d) || classViewer(d.classId); }
+      function scopedEdit(d,key) { return permitted('childManage') || (permitted(key) && classAssigned(d.classId)); }
+      function validChild(d) {
+        return d.keys().hasAll(['firstName','lastName','birthDate','classId','guardianUids','emergencyName','emergencyPhone','pickupNames','allergyNotes','active','createdAt','updatedAt'])
+          && d.keys().hasOnly(['firstName','lastName','birthDate','classId','guardianUids','emergencyName','emergencyPhone','pickupNames','allergyNotes','dietaryNotes','active','createdAt','updatedAt'])
+          && d.firstName is string && d.firstName.size() > 0 && d.firstName.size() <= 75
+          && d.lastName is string && d.lastName.size() > 0 && d.lastName.size() <= 75
+          && d.birthDate is string && (d.birthDate == '' || d.birthDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))
+          && d.classId is string && d.classId.size() <= 128
+          && d.guardianUids is list && d.guardianUids.size() <= 4
+          && textField(d,'emergencyName',100) && textField(d,'emergencyPhone',40)
+          && textField(d,'pickupNames',400) && textField(d,'allergyNotes',500) && textField(d,'dietaryNotes',400)
+          && d.active is bool && d.updatedAt == request.time;
+      }
+      function validGuardians(d) {
+        let u = d.guardianUids;
+        return (u.size() < 1 || (u[0] is string && approvedUid(u[0])))
+          && (u.size() < 2 || (u[1] is string && approvedUid(u[1])))
+          && (u.size() < 3 || (u[2] is string && approvedUid(u[2])))
+          && (u.size() < 4 || (u[3] is string && approvedUid(u[3])));
+      }
+      function validClassLink(d) { return d.classId == '' || exists(/databases/$(database)/documents/ministryClasses/$(d.classId)); }
+      function enrollmentApproved(d) {
+        let p = /databases/$(database)/documents/classEnrollments/$(id);
+        return exists(p) && get(p).data.status == 'pending' && get(p).data.classId == d.classId
+          && get(p).data.guardianUid in resource.data.guardianUids && existsAfter(p)
+          && getAfter(p).data.status == 'accepted' && getAfter(p).data.updatedAt == request.time;
+      }
+      function enrollChange(d) {
+        return permitted('childEnroll') && resource.data.active == true && classAssigned(d.classId)
+          && get(/databases/$(database)/documents/ministryClasses/$(d.classId)).data.active == true
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['classId','updatedAt'])
+          && (classAssigned(resource.data.classId) || enrollmentApproved(d));
+      }
+      allow get: if childRead(resource.data);
+      allow list: if permitted('childManage');
+      allow list: if guardian(resource.data);
+      allow list: if classViewer(resource.data.classId);
+      allow create: if permitted('childManage') && validChild(request.resource.data)
+        && validGuardians(request.resource.data) && validClassLink(request.resource.data) && request.resource.data.createdAt == request.time;
+      allow update: if validChild(request.resource.data) && (
+        (permitted('childManage') && request.resource.data.createdAt == resource.data.createdAt
+          && (request.resource.data.guardianUids == resource.data.guardianUids || validGuardians(request.resource.data))
+          && (request.resource.data.classId == resource.data.classId || validClassLink(request.resource.data)))
+        || enrollChange(request.resource.data)
+        || (scopedEdit(resource.data,'childEdit')
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['firstName','lastName','birthDate','emergencyName','emergencyPhone','pickupNames','allergyNotes','dietaryNotes','updatedAt'])));
+      match /attendance/{date} {
+        function child() { return get(/databases/$(database)/documents/children/$(id)).data; }
+        function validAttendance(d) {
+          return date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') && d.keys().hasAll(['status','checkedInAt','checkedOutAt','pickupName','updatedBy','updatedAt'])
+            && d.keys().hasOnly(['status','checkedInAt','checkedOutAt','pickupName','updatedBy','updatedAt'])
+            && d.status in ['present','absent','checked_in','checked_out'] && d.updatedBy == request.auth.uid && d.updatedAt == request.time;
+        }
+        function normalMark(d) {
+          return scopedEdit(child(),'childAttendance') && d.status in ['present','absent']
+            && d.checkedInAt == null && d.checkedOutAt == null && d.pickupName == ''
+            && (resource == null || resource.data.status in ['present','absent']);
+        }
+        function checkIn(d) {
+          return scopedEdit(child(),'childCheckin') && d.status == 'checked_in' && d.checkedInAt == request.time
+            && d.checkedOutAt == null && d.pickupName == '' && (resource == null || resource.data.status in ['present','absent']);
+        }
+        function checkOut(d) {
+          return scopedEdit(child(),'childCheckin') && resource != null && resource.data.status == 'checked_in'
+            && d.status == 'checked_out' && d.checkedInAt == resource.data.checkedInAt && d.checkedOutAt == request.time
+            && d.pickupName is string && d.pickupName.size() > 0 && d.pickupName.size() <= 100;
+        }
+        allow read: if childRead(child());
+        allow create, update: if validAttendance(request.resource.data) && child().active == true
+          && (normalMark(request.resource.data) || checkIn(request.resource.data) || checkOut(request.resource.data));
+      }
+    }
+    // Minimal staff directory: display only, never a source of authorization.
+    match /ministryStaff/{uid} {
+      function target() { return getAfter(/databases/$(database)/documents/users/$(uid)).data; }
+      allow read: if approved() && resource.data.active == true;
+      allow delete: if admin() && (target().status != 'approved' || target().get('classIds',[]).size() == 0 || !target().get('positions',[]).hasAny(['teacher','aide']));
+      allow create, update: if admin() && request.resource.data.keys().hasOnly(['name','positions','classIds','active','updatedAt'])
+        && request.resource.data.name == target().name && request.resource.data.positions is list && request.resource.data.positions.hasOnly(['teacher','aide']) && request.resource.data.positions.size() > 0 && target().get('positions',[]).hasAll(request.resource.data.positions)
+        && request.resource.data.classIds == target().get('classIds',[]) && request.resource.data.active == (target().status == 'approved')
+        && request.resource.data.updatedAt == request.time;
+    }
+    // Private member calendar bookmarks; never grant access to other users.
+    match /users/{uid}/savedEvents/{id} {
+      allow read, delete: if approved() && request.auth.uid == uid;
+      allow create, update: if approved() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['eventId','date','savedAt'])
+        && request.resource.data.eventId is string && request.resource.data.eventId.size() <= 128
+        && request.resource.data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && id == request.resource.data.eventId + '_' + request.resource.data.date
+        && request.resource.data.savedAt == request.time;
+    }
+    // Private reference index keeps the dashboard from reading every calendar
+    // occurrence on each visit. Existing RSVP documents remain authoritative.
+    match /users/{uid}/rsvpRefs/{key} {
+      allow read, delete: if approved() && request.auth.uid == uid;
+      allow create, update: if approved() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['eventId','date','savedAt'])
+        && request.resource.data.eventId is string && request.resource.data.eventId.size() <= 128
+        && request.resource.data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && key == request.resource.data.eventId + '_' + request.resource.data.date
+        && request.resource.data.savedAt == request.time
+        && getAfter(/databases/$(database)/documents/events/$(request.resource.data.eventId)/occurrences/$(request.resource.data.date)/rsvps/$(uid)).data.status in ['going','maybe'];
+    }
+    function classExistsActive(id) {
+      return id is string && id != '' && get(/databases/$(database)/documents/ministryClasses/$(id)).data.active == true;
+    }
+    function classAction(key,id) { return permitted(key) && (permitted('childManage') || classAssigned(id)); }
+    match /classEnrollments/{id} {
+      function linkedChild() { return get(/databases/$(database)/documents/children/$(id)).data; }
+      function requestValid(d) {
+        let child = linkedChild();
+        return d.keys().hasOnly(['classId','guardianUid','childName','status','updatedAt'])
+          && d.guardianUid == request.auth.uid && d.guardianUid in child.guardianUids
+          && child.active == true && d.childName == child.firstName + ' ' + child.lastName
+          && d.status == 'pending' && classExistsActive(d.classId) && d.updatedAt == request.time;
+      }
+      allow read: if approved() && (resource.data.guardianUid == request.auth.uid || permitted('childManage') || classAction('childEnroll',resource.data.classId));
+      allow create: if approved() && requestValid(request.resource.data);
+      allow update: if approved() && (
+        (requestValid(request.resource.data))
+        || ((permitted('childManage') || classAction('childEnroll',resource.data.classId))
+          && resource.data.status == 'pending'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt'])
+          && request.resource.data.status in ['accepted','declined']
+          && request.resource.data.updatedAt == request.time
+          && (request.resource.data.status == 'declined' ||
+            (linkedChild().active == true && resource.data.guardianUid in linkedChild().guardianUids
+            && getAfter(/databases/$(database)/documents/children/$(id)).data.classId == resource.data.classId
+            && getAfter(/databases/$(database)/documents/children/$(id)).data.updatedAt == request.time))));
+      allow delete: if approved() && resource.data.guardianUid == request.auth.uid && resource.data.status == 'pending';
+    }
+    function pantryReadable() {
+      return permitted('pantryView') || permitted('pantryManage') || permitted('pantryReserve') || permitted('pantryReports');
+    }
+    function whole(n,min,max) { return n is int && n >= min && n <= max; }
+    function staffNeed(d) { return classAction('refreshmentManage',d.classId); }
+    function publishNeed(d) { return !(d.mode in ['volunteer','donation','optional']) || classAction('refreshmentVolunteer',d.classId); }
+    function needPath(id) { return /databases/$(database)/documents/refreshmentNeeds/$(id); }
+    function pantryPath(id) { return /databases/$(database)/documents/pantryItems/$(id); }
+    function pledgePath(id) { let key = id + '_' + request.auth.uid; return /databases/$(database)/documents/refreshmentPledges/$(key); }
+    function qtyBefore(id) { let p = pledgePath(id); return exists(p) ? get(p).data.quantity : 0; }
+    function pledgeDelta(id) {
+      let p = pledgePath(id);
+      return existsAfter(p) && getAfter(p).data.updatedAt == request.time
+        && request.resource.data.pledged == resource.data.pledged + getAfter(p).data.quantity - qtyBefore(id);
+    }
+    function supplyReminder(due,value) {
+      return value == null || (value is timestamp && value in [due-duration.value(10080,'m'),due-duration.value(4320,'m'),due-duration.value(1440,'m')]);
+    }
+    function validNeed(d) {
+      return d.keys().hasAll(['classId','className','title','unit','quantity','mode','date','time','dueAt','reminders','nextCheckAt','notes','pantryId','reserved','pledged','status','createdBy','createdAt','updatedAt'])
+        && d.keys().hasOnly(['classId','className','title','unit','quantity','mode','date','time','dueAt','reminders','nextCheckAt','notes','pantryId','reserved','pledged','status','createdBy','createdAt','updatedAt'])
+        && d.classId is string && d.classId.size() <= 128 && textField(d,'className',100)
+        && d.title is string && d.title.size() > 0 && d.title.size() <= 100
+        && d.unit is string && d.unit.size() > 0 && d.unit.size() <= 40
+        && whole(d.quantity,1,1000) && whole(d.reserved,0,d.quantity) && whole(d.pledged,0,d.quantity-d.reserved)
+        && d.mode in ['volunteer','church','covered','donation','optional']
+        && d.status in ['open','received','cancelled']
+        && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && d.time.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && d.dueAt is timestamp && d.reminders is bool && supplyReminder(d.dueAt,d.nextCheckAt) && (d.reminders || d.nextCheckAt == null) && textField(d,'notes',240) && textField(d,'pantryId',128)
+        && (d.reserved == 0 || d.pantryId != '') && d.updatedAt == request.time;
+    }
+    function reserveProof(id,d,before) {
+      let p = pantryPath(d.pantryId);
+      let after = getAfter(p).data;
+      let movement = getAfter(/databases/$(database)/documents/pantryItems/$(d.pantryId)/movements/$(after.lastMovementId)).data;
+      return classAction('pantryReserve',d.classId) && d.pantryId != ''
+        && after.updatedAt == request.time && movement.at == request.time && movement.needId == id
+        && (d.reserved <= before || (after.active == true && after.name == d.title && after.unit == d.unit))
+        && after.reserved == get(p).data.reserved + d.reserved - before
+        && after.stock == get(p).data.stock - (d.status == 'received' ? before : 0);
+    }
+    match /refreshmentNeeds/{id} {
+      allow read: if approved() || scheduler();
+      allow create: if staffNeed(request.resource.data) && publishNeed(request.resource.data)
+        && validNeed(request.resource.data) && classExistsActive(request.resource.data.classId)
+        && request.resource.data.createdBy == request.auth.uid && request.resource.data.createdAt == request.time
+        && request.resource.data.status == 'open' && request.resource.data.pledged == 0 && request.resource.data.dueAt > request.time
+        && (request.resource.data.reserved == 0 || reserveProof(id,request.resource.data,0));
+      allow update: if validNeed(request.resource.data) && resource.data.status == 'open' && (
+        (staffNeed(resource.data) && request.resource.data.classId == resource.data.classId
+          && request.resource.data.createdBy == resource.data.createdBy && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.pledged == resource.data.pledged
+          && (resource.data.reserved == 0 || request.resource.data.pantryId == resource.data.pantryId)
+          && (request.resource.data.reserved == resource.data.reserved || reserveProof(id,request.resource.data,resource.data.reserved))
+          && ((request.resource.data.status == 'open' && request.resource.data.dueAt > request.time
+            && publishNeed(request.resource.data)
+            && (resource.data.pledged == 0 || (request.resource.data.mode in ['volunteer','donation','optional']
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity','mode','notes','reserved','pantryId','updatedAt','reminders','nextCheckAt']))))
+            || (request.resource.data.status in ['received','cancelled'] && request.resource.data.reserved == 0
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','reserved','updatedAt','nextCheckAt']))))
+        || (approved() && resource.data.mode in ['volunteer','donation','optional'] && resource.data.dueAt > request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pledged','updatedAt']) && pledgeDelta(id)));
+      allow update: if scheduler() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nextCheckAt'])
+        && supplyReminder(resource.data.dueAt,request.resource.data.nextCheckAt)
+        && (request.resource.data.nextCheckAt == null || request.resource.data.nextCheckAt > resource.data.nextCheckAt);
+
+    }
+    match /refreshmentPledges/{id} {
+      function validPledge(d) {
+        let p = needPath(d.needId);
+        let n = get(p).data;
+        let prev = resource == null ? 0 : resource.data.quantity;
+        return d.keys().hasOnly(['uid','needId','classId','quantity','name','nextReminderAt','updatedAt'])
+          && d.uid == request.auth.uid && id == d.needId + '_' + request.auth.uid
+          && d.classId == n.classId && d.name == userDoc().data.name && whole(d.quantity,0,1000)
+          && d.updatedAt == request.time && supplyReminder(n.dueAt,d.nextReminderAt) && ((d.quantity > 0 && n.reminders) || d.nextReminderAt == null) && n.status == 'open' && n.mode in ['volunteer','donation','optional'] && n.dueAt > request.time
+          && getAfter(p).data.pledged == n.pledged + d.quantity - prev && getAfter(p).data.updatedAt == request.time;
+      }
+      allow get: if scheduler() || (approved() && ((resource == null && id.matches("^.+_" + request.auth.uid + "$"))
+        || (resource != null && (resource.data.uid == request.auth.uid || staffNeed(resource.data)))));
+      allow list: if scheduler() || (approved() && (resource.data.uid == request.auth.uid || staffNeed(resource.data)));
+      allow create: if approved() && validPledge(request.resource.data);
+      allow update: if approved() && resource.data.uid == request.auth.uid && request.resource.data.needId == resource.data.needId && validPledge(request.resource.data);
+      allow update: if scheduler() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nextReminderAt'])
+        && supplyReminder(get(needPath(resource.data.needId)).data.dueAt,request.resource.data.nextReminderAt)
+        && (request.resource.data.nextReminderAt == null || request.resource.data.nextReminderAt > resource.data.nextReminderAt);
+    }
+    match /pantryItems/{id} {
+      function validStock(d) {
+        return d.keys().hasAll(['name','unit','minimum','expiry','stock','reserved','active','lastMovementId','createdAt','updatedAt'])
+          && d.keys().hasOnly(['name','unit','minimum','expiry','stock','reserved','active','lastMovementId','createdAt','updatedAt'])
+          && d.name is string && d.name.size() > 0 && d.name.size() <= 100 && d.unit is string && d.unit.size() > 0 && d.unit.size() <= 40
+          && whole(d.minimum,0,10000) && whole(d.stock,0,100000) && whole(d.reserved,0,d.stock)
+          && d.expiry is string && (d.expiry == '' || d.expiry.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))
+          && d.active is bool && textField(d,'lastMovementId',128) && d.updatedAt == request.time;
+      }
+      function linkedReservation(m) {
+        let p = needPath(m.needId);
+        let old = exists(p) ? get(p).data.reserved : 0;
+        let n = getAfter(p).data;
+        return classAction('pantryReserve',n.classId) && staffNeed(n)
+          && n.pantryId == id && n.updatedAt == request.time && m.reservedAfter == m.reservedBefore + n.reserved - old
+          && m.stockAfter == m.stockBefore - (n.status == 'received' ? old : 0)
+          && ((n.status == 'open' && m.kind == 'reserve') || (n.status == 'cancelled' && m.kind == 'release') || (n.status == 'received' && m.kind == 'use'));
+      }
+      function movementProof(d) {
+        let m = getAfter(/databases/$(database)/documents/pantryItems/$(id)/movements/$(d.lastMovementId)).data;
+        return d.lastMovementId != resource.data.lastMovementId && m.at == request.time && m.actorUid == request.auth.uid
+          && m.stockBefore == resource.data.stock && m.reservedBefore == resource.data.reserved && m.stockAfter == d.stock && m.reservedAfter == d.reserved
+          && d.diff(resource.data).affectedKeys().hasOnly(['stock','reserved','lastMovementId','updatedAt'])
+          && ((permitted('pantryManage') && m.kind in ['donation','purchase','adjustment','discard'] && m.needId == '' && d.reserved == resource.data.reserved)
+            || linkedReservation(m));
+      }
+      allow read: if pantryReadable();
+      allow create: if permitted('pantryManage') && validStock(request.resource.data)
+        && request.resource.data.stock == 0 && request.resource.data.reserved == 0 && request.resource.data.lastMovementId == '' && request.resource.data.createdAt == request.time;
+      allow update: if validStock(request.resource.data) && (
+        (permitted('pantryManage') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','unit','minimum','expiry','active','updatedAt'])
+          && (resource.data.reserved == 0 || (request.resource.data.name == resource.data.name && request.resource.data.unit == resource.data.unit && request.resource.data.active == true)))
+        || movementProof(request.resource.data));
+      match /movements/{mid} {
+        function item() { return pantryPath(id); }
+        allow read: if permitted('pantryManage') || permitted('pantryReports');
+        allow create: if pantryReadable() && request.resource.data.keys().hasOnly(['kind','needId','note','stockBefore','stockAfter','reservedBefore','reservedAfter','actorUid','at'])
+          && request.resource.data.actorUid == request.auth.uid && request.resource.data.at == request.time
+          && textField(request.resource.data,'note',160) && textField(request.resource.data,'needId',128)
+          && get(item()).data.lastMovementId != mid && getAfter(item()).data.lastMovementId == mid && getAfter(item()).data.updatedAt == request.time;
+      }
+    }
+    // Fellowship uses one canonical calendar event/RSVP and standard volunteer shifts.
+    function mealEventPath(id) { return /databases/$(database)/documents/events/$(id); }
+    function mealOpen(id) {
+      let e = get(mealEventPath(id)).data;
+      return e.fellowship == true && e.cancelled == false && e.fellowshipEndAt > request.time;
+    }
+    match /fellowshipMeals/{id} {
+      allow read: if approved();
+      allow create: if permitted('fellowship') && permitted('calendar')
+        && request.resource.data.keys().hasAll(['eventId','shiftIds','createdBy','createdAt'])
+        && request.resource.data.keys().hasOnly(['eventId','shiftIds','createdBy','createdAt'])
+        && request.resource.data.eventId == id && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time && request.resource.data.shiftIds is list
+        && request.resource.data.shiftIds.size() <= 2
+        && getAfter(mealEventPath(id)).data.fellowship == true
+        && getAfter(mealEventPath(id)).data.mealShiftIds == request.resource.data.shiftIds
+        && getAfter(mealEventPath(id)).data.createdAt == request.time;
+    }
+    function mealItemPath(id) { return /databases/$(database)/documents/mealItems/$(id); }
+    function mealPledgePath(id) { let key = id + '_' + request.auth.uid; return /databases/$(database)/documents/mealPledges/$(key); }
+    function mealPrevious(id) { let p = mealPledgePath(id); return exists(p) ? get(p).data.quantity : 0; }
+    function mealDelta(id) {
+      let p = mealPledgePath(id);
+      return existsAfter(p) && getAfter(p).data.updatedAt == request.time
+        && request.resource.data.pledged == resource.data.pledged + getAfter(p).data.quantity - mealPrevious(id);
+    }
+    match /mealItems/{id} {
+      function validItem(d) {
+        return d.keys().hasAll(['mealId','title','unit','category','quantity','pledged','notes','active','createdAt','updatedAt'])
+          && d.keys().hasOnly(['mealId','title','unit','category','quantity','pledged','notes','active','createdAt','updatedAt'])
+          && d.mealId is string && d.mealId.size() <= 128 && d.title is string && d.title.size() > 0 && d.title.size() <= 100
+          && d.unit is string && d.unit.size() > 0 && d.unit.size() <= 40
+          && d.category in ['Main dish','Side dish','Dessert','Drinks','Bread','Paper goods','Other']
+          && whole(d.quantity,1,1000) && whole(d.pledged,0,d.quantity)
+          && textField(d,'notes',240) && d.active is bool && d.updatedAt == request.time;
+      }
+      allow read: if approved();
+      allow create: if permitted('fellowship') && validItem(request.resource.data)
+        && mealOpen(request.resource.data.mealId) && request.resource.data.pledged == 0
+        && request.resource.data.active == true && request.resource.data.createdAt == request.time
+        && exists(/databases/$(database)/documents/fellowshipMeals/$(request.resource.data.mealId));
+      allow update: if validItem(request.resource.data) && mealOpen(resource.data.mealId) && (
+        (permitted('fellowship') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title','unit','category','quantity','notes','active','updatedAt'])
+          && (resource.data.pledged == 0 || (request.resource.data.active == true && request.resource.data.title == resource.data.title && request.resource.data.unit == resource.data.unit)))
+        || (approved() && resource.data.active == true
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pledged','updatedAt']) && mealDelta(id)));
+    }
+    match /mealPledges/{id} {
+      function validMealPledge(d) {
+        let p = mealItemPath(d.itemId);
+        let item = get(p).data;
+        let prev = resource == null ? 0 : resource.data.quantity;
+        return d.keys().hasOnly(['uid','itemId','mealId','name','title','unit','quantity','updatedAt'])
+          && d.uid == request.auth.uid && id == d.itemId + '_' + request.auth.uid
+          && d.mealId == item.mealId && d.title == item.title && d.unit == item.unit
+          && d.name == userDoc().data.name && whole(d.quantity,0,1000) && d.updatedAt == request.time
+          && item.active == true && mealOpen(item.mealId)
+          && getAfter(p).data.pledged == item.pledged + d.quantity - prev && getAfter(p).data.updatedAt == request.time;
+      }
+      allow get: if approved() && (permitted('fellowship') || (resource == null && id.matches('^.+_' + request.auth.uid + '$')) || (resource != null && resource.data.uid == request.auth.uid));
+      allow list: if approved() && (permitted('fellowship') || resource.data.uid == request.auth.uid);
+      allow create: if approved() && validMealPledge(request.resource.data);
+      allow update: if approved() && resource.data.uid == request.auth.uid && request.resource.data.itemId == resource.data.itemId && validMealPledge(request.resource.data);
+    }
+
+    // Church Life: opt-in month/day only, moderated testimonies, private votes.
+    function validEngagement(d) {
+      return d is map && d.keys().hasAll(['celebrations','testimonies','polls','trivia'])
+        && d.keys().hasOnly(['celebrations','testimonies','polls','trivia']) && d.values().hasOnly([true,false]);
+    }
+    function monthDay(v) {
+      return v is string && (v == '' || v.matches('^(0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])$')
+        || v.matches('^(0[469]|11)-(0[1-9]|[12][0-9]|30)$') || v.matches('^02-(0[1-9]|1[0-9]|2[0-9])$'));
+    }
+    match /celebrations/{uid} {
+      allow read: if approved();
+      allow create, update: if approved() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name','birthday','anniversary','updatedAt'])
+        && request.resource.data.name == userDoc().data.name && monthDay(request.resource.data.birthday)
+        && monthDay(request.resource.data.anniversary) && (request.resource.data.birthday != '' || request.resource.data.anniversary != '')
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if approved() && (request.auth.uid == uid || admin() || permitted('memberApprove'));
+    }
+    match /testimonies/{id} {
+      allow read: if approved() && (resource.data.status == 'published' || resource.data.createdBy == request.auth.uid || permitted('engagement'));
+
+      allow create: if approved() && request.resource.data.keys().hasOnly(['title','body','createdBy','authorName','status','createdAt'])
+        && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 100
+        && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 2400
+        && request.resource.data.createdBy == request.auth.uid && request.resource.data.authorName == userDoc().data.name
+        && request.resource.data.status == 'pending' && request.resource.data.createdAt == request.time;
+      allow update: if permitted('engagement') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status in ['pending','published','declined'];
+      allow delete: if approved() && (resource.data.createdBy == request.auth.uid || permitted('engagement'));
+    }
+    function optionText(v, max) { return v is string && v.size() > 0 && v.size() <= max; }
+    function pollOptions(o) {
+      return o is list && o.size() >= 2 && o.size() <= 5 && optionText(o[0],90) && optionText(o[1],90)
+        && (o.size() < 3 || optionText(o[2],90)) && (o.size() < 4 || optionText(o[3],90)) && (o.size() < 5 || optionText(o[4],90));
+    }
+    match /polls/{id} {
+      function pollPath() { return /databases/$(database)/documents/polls/$(id); }
+      function ballotPath(uid) { return /databases/$(database)/documents/polls/$(id)/votes/$(uid); }
+      function votingOpen(d) { return d.status == 'open' && d.closesAt > request.time; }
+      function validChoice(c,n) { return c in ['a','b'] || (c == 'c' && n >= 3) || (c == 'd' && n >= 4) || (c == 'e' && n >= 5); }
+      function countDelta(k,b,a,old,next) {
+        return a.get(k,-1) is int && a.get(k,-1) >= 0 && a.get(k,-1) == b[k] + (next == k ? 1 : 0) - (old == k ? 1 : 0);
+      }
+      function validVoteChange() {
+        let path = ballotPath(request.auth.uid);
+        let old = exists(path) ? get(path).data.choice : '';
+        let next = existsAfter(path) ? getAfter(path).data.choice : '';
+        let b = resource.data.counts;
+        let a = request.resource.data.counts;
+        return old != next && (next == '' || validChoice(next,resource.data.options.size()))
+          && a.keys().hasOnly(['a','b','c','d','e'])
+          && countDelta('a',b,a,old,next) && countDelta('b',b,a,old,next)
+          && countDelta('c',b,a,old,next) && countDelta('d',b,a,old,next) && countDelta('e',b,a,old,next);
+      }
+      allow read: if approved();
+      allow create: if permitted('engagement') && request.resource.data.keys().hasOnly(['question','options','counts','status','closeDate','closesAt','createdBy','createdAt','updatedAt'])
+        && optionText(request.resource.data.question,160) && pollOptions(request.resource.data.options)
+        && request.resource.data.counts == {'a':0,'b':0,'c':0,'d':0,'e':0}
+        && request.resource.data.status == 'open' && request.resource.data.closeDate is string
+        && request.resource.data.closeDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && request.resource.data.closesAt is timestamp && request.resource.data.closesAt > request.time
+        && request.resource.data.createdBy == request.auth.uid && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time;
+      allow update: if permitted('engagement') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status in ['closed','archived'];
+      allow update: if approved() && votingOpen(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['counts','updatedAt'])
+        && request.resource.data.updatedAt == request.time && validVoteChange();
+      match /votes/{uid} {
+        function ballotParentChanged() {
+          return votingOpen(get(pollPath()).data) && getAfter(pollPath()).data.updatedAt == request.time
+            && getAfter(pollPath()).data.counts != get(pollPath()).data.counts;
+        }
+        allow get: if approved() && request.auth.uid == uid;
+        allow create, update: if approved() && request.auth.uid == uid && ballotParentChanged()
+          && request.resource.data.keys().hasOnly(['choice','updatedAt'])
+          && validChoice(request.resource.data.choice,get(pollPath()).data.options.size()) && request.resource.data.updatedAt == request.time;
+        allow delete: if approved() && request.auth.uid == uid && ballotParentChanged();
+      }
+    }
+    match /triviaQuestions/{id} {
+      allow read: if approved() && (resource.data.active == true || permitted('engagement'));
+      allow create: if permitted('engagement') && request.resource.data.keys().hasOnly(['question','options','correct','reference','active','createdAt'])
+        && optionText(request.resource.data.question,180) && request.resource.data.options is list && request.resource.data.options.size() == 4
+        && optionText(request.resource.data.options[0],100) && optionText(request.resource.data.options[1],100)
+        && optionText(request.resource.data.options[2],100) && optionText(request.resource.data.options[3],100)
+        && request.resource.data.correct is int && request.resource.data.correct >= 0 && request.resource.data.correct < 4
+        && optionText(request.resource.data.reference,120) && request.resource.data.active == true && request.resource.data.createdAt == request.time;
+      allow update: if permitted('engagement') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active'])
+        && request.resource.data.active is bool;
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
