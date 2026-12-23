@@ -13,11 +13,11 @@ import { Menu, X, Church, CalendarDays, Heart, Users, LogIn, LogOut, ArrowLeft, 
 import './style.css';
 import { MemberManager, SpecialHoursEditor, SpecialHoursPublic } from './admin-tools';
 import { AnnouncementEditor, AnnouncementFeed } from './announcement-tools';
-import { sortHours, applyHoursChange, churchToday } from './schedule';
+import { sortHours, applyHoursChange, churchToday, formatDate } from './schedule';
 import { ProfileEditor, PasswordEditor } from './profile-tools';
 import { splitName } from './profile';
 import { ChurchCalendar, EventManager, EventCard } from './calendar-tools';
-import { occurrences, upcomingEvents, normalizeEvent, centralInstant, addDays } from './calendar';
+import { occurrences, upcomingEvents, normalizeEvent, centralInstant, addDays, eventTime } from './calendar';
 import { AuthModal } from './auth-modal';
 import { canChangeAccountType, requestReset, authErrorMessage } from './account';
 import { MemberCommunity } from './social-tools';
@@ -36,11 +36,13 @@ import {hasPermission,memberDirectoryAccess,staffAccess,isFullAdmin,canManageAcc
 import {accountServerReady,performAccountAction} from './account-service';
 import {ChildrenPage,useMinistryClasses} from './children-tools';
 import {Dashboard,MobileMemberNav} from './dashboard-tools';
-import {prepareVideo,VideoSettings} from './video-tools';
+import {prepareVideo} from './video-tools';
 import {FellowshipPage} from './fellowship-tools';
+import {AdminOverview} from './overview-tools';
 import {ChurchLifePage,CelebrationEditor} from './engagement-tools';
-import {DEFAULT_LIFE} from './engagement';
 import {configureSession} from './session';
+import {DEFAULT_FEATURES,normalizeFeatures,effectiveFeatures,pageEnabled,lifeFeatures,permissionModule} from './features';
+import {FeaturesContext,FeatureManager,useFeatures} from './feature-tools';
 
 const defaultChurchInfo = {
   address: '11280 Highway 84 E, Zephyr, TX 76890',
@@ -62,7 +64,11 @@ function App() {
   const [profileError,setProfileError]=useState('');
   const [restoreSlow,setRestoreSlow]=useState(false);
   const [publicBypass,setPublicBypass]=useState(false);
-  const [lifeSettings,setLifeSettings]=useState(DEFAULT_LIFE);
+  const [featureSettings,setFeatureSettings]=useState(DEFAULT_FEATURES);
+  const [featureReady,setFeatureReady]=useState(!db),[featureError,setFeatureError]=useState('');
+  const features=useMemo(()=>effectiveFeatures(featureSettings),[featureSettings]);
+  const lifeSettings=lifeFeatures(features);
+  useEffect(()=>{if(!db)return;return onSnapshot(doc(db,'siteSettings','features'),{includeMetadataChanges:true},s=>{if(s.metadata.fromCache||s.metadata.hasPendingWrites)return;setFeatureSettings(v=>{const next=normalizeFeatures(s.data());return JSON.stringify(v)===JSON.stringify(next)?v:next;});setFeatureReady(true);setFeatureError('');},()=>{setFeatureReady(false);setFeatureError('Unable to verify church feature settings. Refresh to retry.');});},[]);
   const [authTarget,setAuthTarget]=useState(null);
   const [content,setContent]=useState(DEFAULT_CONTENT);
   const [authBusy, setAuthBusy] = useState(false);
@@ -81,17 +87,17 @@ function App() {
   const [giving, setGiving] = useState(defaultGiving);
   const [churchInfo, setChurchInfo] = useState(defaultChurchInfo);
   const [specialHours,setSpecialHours] = useState([]);
-  const [videoEnabled,setVideoEnabled]=useState(false);
+  const videoEnabled=false;
   const [notice, setNotice] = useState('');
   const [loadingData, setLoadingData] = useState(true);
   const approved = profile?.status === 'approved' && ['member','admin','owner'].includes(profile.role);
   const admin = isAdmin(profile);
-  const staff=staffAccess(profile),directory=memberDirectoryAccess(profile),calendarStaff=hasPermission(profile,'calendar');
-  const {classes, error:classesError}=useMinistryClasses(approved&&['admin','children','dashboard'].includes(active));
+  const staff=staffAccess(profile),directory=memberDirectoryAccess(profile),calendarStaff=features.calendar&&hasPermission(profile,'calendar');
+  const {classes, error:classesError}=useMinistryClasses(featureReady&&features.children&&approved&&['admin','children','dashboard'].includes(active));
   const [accountReady,setAccountReady]=useState(false);
   useEffect(()=>{let alive=true;setAccountReady(false);if(admin&&active==='admin')accountServerReady().then(v=>{if(alive)setAccountReady(v);});return()=>{alive=false;};},[admin,active]);
-  const prayerData=usePrayers(profile,user,active==='prayer'||active==='admin');
-  const pushReady=usePushReady(admin,!admin&&hasPermission(profile,'notifications'));
+  const prayerData=usePrayers(profile,user,featureReady&&features.prayer&&(active==='prayer'||active==='admin'));
+  const pushReady=usePushReady(featureReady&&features.notifications&&admin,featureReady&&features.notifications&&!admin&&hasPermission(profile,'notifications'));
 
   useEffect(() => {
     if (!auth) return;
@@ -121,7 +127,7 @@ function App() {
       const q = query(collection(db, name), orderBy(sortField, 'desc'));
       unsubscribers.push(onSnapshot(q, (s) => setter(s.docs.map(d => ({ ...d.data(), id: d.id }))), (e) => console.warn(name, e.message)));
     };
-    listen('events', setEvents, 'date');
+
     unsubscribers.push(onSnapshot(doc(db, 'siteSettings', 'public'), s => {
       setGiving({ ...defaultGiving, ...(s.exists() ? s.data().giving : {}) });
       const nextInfo = { ...defaultChurchInfo, ...(s.exists() ? s.data().churchInfo : {}) };
@@ -129,37 +135,39 @@ function App() {
       const nextContent={...DEFAULT_CONTENT,...(s.exists()?s.data().content:{})};
       setContent(previous=>JSON.stringify(previous)===JSON.stringify(nextContent)?previous:nextContent);
       setSpecialHours(sortHours(s.exists() ? s.data().specialHours : []));
-      setVideoEnabled(s.exists()&&s.data().videoUploadsEnabled===true);
-      setLifeSettings({...DEFAULT_LIFE,...(s.exists()?s.data().engagement:{})});
+
       const nextScripture={...DEFAULT_SCRIPTURE,...(s.exists()?s.data().scripture:{})};setScripture(old=>JSON.stringify(old)===JSON.stringify(nextScripture)?old:nextScripture);
     }, e => console.warn('siteSettings', e.message)));
     setLoadingData(false);
     return () => unsubscribers.forEach(fn => fn());
   }, []);
 
+  useEffect(()=>{setEvents([]);if(!db||!featureReady||!features.calendar)return;return onSnapshot(query(collection(db,'events'),orderBy('date','desc')),s=>setEvents(s.docs.map(d=>({...d.data(),id:d.id}))),e=>console.warn('events',e.message));},[featureReady,features.calendar]);
   useEffect(()=>{
-    if(!db)return;
+    setAnnouncements([]);if(!db||!featureReady||!features.announcements)return;
     let current=[],legacy=[];
     const read=s=>s.docs.map(d=>({...d.data(),id:d.id}));
     const sync=()=>setAnnouncements([...new Map([...legacy,...current].map(a=>[a.id,a])).values()].sort((a,b)=>(b.createdAt?.seconds||0)-(a.createdAt?.seconds||0)));
     const a=onSnapshot(query(collection(db,'announcements'),where('expirationDate','>=',today),limit(100)),s=>{current=read(s);sync();},e=>console.warn('active announcements',e.message));
     const b=onSnapshot(query(collection(db,'announcements'),orderBy('createdAt','desc'),limit(12)),s=>{legacy=read(s).filter(a=>!a.expirationDate);sync();},e=>console.warn('legacy announcements',e.message));
     return()=>{a();b();};
-  },[today]);
+  },[today,featureReady,features.announcements]);
   useEffect(() => {
     if (!db || !directory || !['admin','children','events','fellowship'].includes(active)) { setMembers([]); return; }
     const q=admin?collection(db,'users'):query(collection(db,'users'),where('role','in',['member','admin','owner']));
     return onSnapshot(q, s => setMembers(s.docs.map(d => ({ ...d.data(), id: d.id })).filter(m=>m.role!=='scheduler')), e => {setMembers([]);console.warn('members',e.message);});
   }, [directory,admin,active,user?.uid]);
   const [socialNames,setSocialNames]=useState([]);
-  const needReportNames=(calendarStaff||hasPermission(profile,'volunteer'))&&['events','admin','fellowship'].includes(active);
+  const needReportNames=featureReady&&(calendarStaff||(features.volunteer&&hasPermission(profile,'volunteer')))&&['events','admin','fellowship'].includes(active);
   useEffect(()=>{setSocialNames([]);if(!db||!needReportNames)return;return onSnapshot(query(collection(db,'socialProfiles'),limit(150)),s=>setSocialNames(s.docs.map(d=>({id:d.id,name:d.data().displayName}))),()=>{});},[needReportNames,user?.uid]);
   const reportMembers=[...new Map([...socialNames,...members].map(m=>[m.id,m])).values()];
 
   // Administrators load the full archive on demand; public home keeps recent data bounded.
   const [archiveAnnouncements,setArchiveAnnouncements]=useState([]);
-  useEffect(()=>{if(!hasPermission(profile,'announcements')||active!=='admin'){setArchiveAnnouncements([]);return;}return onSnapshot(query(collection(db,'announcements'),orderBy('createdAt','desc')),s=>setArchiveAnnouncements(s.docs.map(d=>({...d.data(),id:d.id}))),e=>console.warn('announcement archive',e.message));},[hasPermission(profile,'announcements'),active]);
+  useEffect(()=>{if(!featureReady||!features.announcements||!hasPermission(profile,'announcements')||active!=='admin'){setArchiveAnnouncements([]);return;}return onSnapshot(query(collection(db,'announcements'),orderBy('createdAt','desc')),s=>setArchiveAnnouncements(s.docs.map(d=>({...d.data(),id:d.id}))),e=>console.warn('announcement archive',e.message));},[hasPermission(profile,'announcements'),active,featureReady,features.announcements]);
   const go = (page, selection=null) => {
+    if(!pageEnabled(page,features)){page=approved?'dashboard':'home';selection=null;}
+
     if(active==='dashboard'&&page!=='dashboard')dashboardScroll.current=window.scrollY;
     const params=new URLSearchParams();if(page!=='home')params.set('page',page);if(selection?.section)params.set('section',selection.section);if(selection?.item)params.set('item',selection.item);
     window.history.replaceState(null,'','/'+(params.size?'?'+params.toString():''));
@@ -169,6 +177,7 @@ function App() {
     setNavigation(v=>({section:selection?.section||'',item:selection?.item||'',key:v.key+1}));
     setActive(page);setMobileMenu(false);if(!restoreDashboard.current)window.scrollTo({top:0,behavior:'instant'});
   };
+  useEffect(()=>{if(featureReady&&!pageEnabled(active,features))go(approved?'dashboard':'home');},[active,features,featureReady,approved]);
   useLayoutEffect(()=>{if(active!=='dashboard'||!restoreDashboard.current)return;restoreDashboard.current=false;const target=dashboardScroll.current;let done=false;const restore=()=>{if(done)return;if(document.documentElement.scrollHeight-window.innerHeight>=target){window.scrollTo({top:target,behavior:'instant'});done=true;}};restore();const obs=typeof ResizeObserver==='function'?new ResizeObserver(restore):null;obs?.observe(document.querySelector('main'));const timer=setTimeout(()=>{if(!done)window.scrollTo({top:target,behavior:'instant'});obs?.disconnect();},900);return()=>{done=true;clearTimeout(timer);obs?.disconnect();};},[active,navigation.key]);
   const openCommunity=()=>{if(approved||user){go('dashboard');return;}if(!authResolved){flash('Restoring your sign-in. Please try again in a moment.');return;}setAuthTarget('dashboard');setAuthMode('login');setAuthOpen(true);};
   useEffect(()=>{if(approved&&authTarget){initialRoute.current=true;go(authTarget);setAuthTarget(null);}},[approved,authTarget]);
@@ -177,7 +186,7 @@ function App() {
   const manageEvents=()=>{go('admin');setCalendarAdminFocus(v=>v+1);};
   const noticeTimer=useRef(null);
   const flash = (message) => { setNotice(message);window.clearTimeout(noticeTimer.current);noticeTimer.current=window.setTimeout(() => setNotice(''), 10000); };
-  const notificationDevice=useNotificationDevice(user,approved,flash,admin);
+  const notificationDevice=useNotificationDevice(user,approved&&featureReady&&features.notifications,flash,admin);
   async function afterPublish(saved,notify,kind,title,body,itemId) {
     if(!notify){flash(saved);return;}
     if(!pushReady){flash(saved+' Notification sender is not configured.');return;}
@@ -238,7 +247,7 @@ function App() {
     await runTransaction(db,async tx=>{
       const snapshot=await tx.get(ref);
       if(!snapshot.exists()||snapshot.data().status!=='approved'||snapshot.data().role!==member.role)throw Error('Account changed. Reopen its permissions and try again.');
-      const access=accessPayload(payload,{...snapshot.data(),id:member.id});tx.update(ref,access);
+      const access=accessPayload(features.children?payload:{...payload,classIds:snapshot.data().classIds||[]},{...snapshot.data(),id:member.id});tx.update(ref,access);
       const staffPositions=access.positions.filter(v=>['teacher','aide'].includes(v));const mirror=doc(db,'ministryStaff',member.id);
       if(staffPositions.length&&access.classIds.length)tx.set(mirror,{name:snapshot.data().name,positions:staffPositions,classIds:access.classIds,active:true,updatedAt:serverTimestamp()});else tx.delete(mirror);
     });
@@ -356,6 +365,7 @@ function App() {
   async function cancelEvent(id,cancelled,notify=false,title='Church event'){
     const existing=events.find(e=>e.id===id);
     if(existing?.fellowship&&existing.mealShiftIds?.length){
+      if(!features.volunteer)throw Error('Enable volunteer management to change this meal and its linked crew.');
       if(!hasPermission(profile,'volunteer'))throw Error('Volunteer permission is required to cancel or restore this meal and its linked crews.');
       const batch=writeBatch(db);batch.update(doc(db,'events',id),{cancelled,updatedAt:serverTimestamp()});for(const shiftId of existing.mealShiftIds)batch.update(doc(db,'volunteerShifts',shiftId),{cancelled});await batch.commit();
     }else await updateDoc(doc(db,'events',id),{cancelled,updatedAt:serverTimestamp()});
@@ -376,58 +386,68 @@ function App() {
   }
 
   if(!authResolved&&!authOpen&&(!publicBypass||active!=='home'))return <div className="page-wrap"><section className="admin-panel"><h2>Restoring My Church…</h2><p>Checking your saved sign-in.</p>{restoreSlow&&<><p>Still waiting for your connection. Your saved sign-in has not been cleared.</p><button className="btn btn-dark" onClick={()=>location.reload()}>Retry</button><button className="btn secondary-btn" onClick={()=>{setPublicBypass(true);go('home');}}>View public website</button></>}</section></div>;
-  return <div className={"app-shell"+(approved?" signed-in":"")}>
+  return <FeaturesContext.Provider value={features}><div className={"app-shell"+(approved?" signed-in":"")}>
     <header className="topbar"><a className="brand" href="#home" onClick={() => go('home')}><span className="brand-mark"><Church size={23}/></span><span><b>Zephyr Baptist Church</b><small>Zephyr, Texas · LittleZBC</small></span></a>
       <nav className={mobileMenu ? 'nav open' : 'nav'}>
-        {approved&&<button className="admin-nav" onClick={()=>go('dashboard')}>My Church</button>}<button onClick={() => go('home')}>Home</button><button onClick={() => go('about')}>About</button><button onClick={() => go('events')}>Events</button><button onClick={() => go('giving')}>Giving</button>
-        {approved && <><button onClick={() => go('community')}>Community</button><button onClick={()=>go('volunteers')}>Volunteers</button><button onClick={()=>go('fellowship')}>Fellowship</button><button onClick={()=>go('life')}>Church Life</button><button onClick={()=>go('help')}>Helping Hands</button><button onClick={()=>go('children')}>Children</button></>}{(approved||REGULAR_PUBLIC)&&<button onClick={()=>go('prayer')}>Prayer</button>}
+        {approved&&<button className="admin-nav" onClick={()=>go('dashboard')}>My Church</button>}<button onClick={() => go('home')}>Home</button><button onClick={() => go('about')}>About</button>{features.calendar&&<button onClick={() => go('events')}>Events</button>}{features.giving&&<button onClick={() => go('giving')}>Giving</button>}
+        {approved && <>{pageEnabled('community',features)&&<button onClick={() => go('community')}>Community</button>}{features.volunteer&&<button onClick={()=>go('volunteers')}>Volunteers</button>}{features.fellowship&&<button onClick={()=>go('fellowship')}>Fellowship</button>}{pageEnabled('life',features)&&<button onClick={()=>go('life')}>Church Life</button>}{features.help&&<button onClick={()=>go('help')}>Helping Hands</button>}{features.children&&<button onClick={()=>go('children')}>Children</button>}</>}{features.prayer&&(approved||REGULAR_PUBLIC)&&<button onClick={()=>go('prayer')}>Prayer</button>}
         {staff && <button onClick={() => go('admin')} className="admin-nav">{admin?'Admin':'Staff'}</button>}
         {user && <button onClick={()=>go('profile')}>My profile</button>}
         {user ? <button className="nav-account" onClick={logout}><LogOut size={15}/> Sign out</button> : <button className="nav-account" onClick={() => { setAuthMode('login'); setAuthOpen(true); }}><LogIn size={15}/> Member sign in</button>}
       </nav><button className="menu-toggle" onClick={() => setMobileMenu(!mobileMenu)} aria-label="Toggle navigation">{mobileMenu ? <X/> : <Menu/>}</button>
     </header>
 
-    {!firebaseReady && <div className="setup-banner">Firebase isn't connected yet. Copy <b>.env.example</b> to <b>.env.local</b>, add your Firebase web API key, then restart the development server.</div>}
+    {!firebaseReady && <div className="setup-banner">Firebase configuration is incomplete. Check the Firebase web app settings in <b>.env.local</b> (or your hosting environment), then restart or rebuild the site.</div>}
     {profileError&&user&&<div className="setup-banner">{profileError} <button className="text-link" onClick={()=>location.reload()}>Retry</button></div>}
     {notice && <div className="toast" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}
 
     {user&&profile&&['suspended','deleting','deleted'].includes(profile.status)&&<div className="setup-banner">Your member access is {profile.status==='suspended'?'suspended':'locked for account removal'}. Contact a church administrator.</div>}
-    <main>
+    <main>{featureError&&<div className="setup-banner">{featureError}</div>}{!featureReady?<PageWrap><p>Loading church settings…</p></PageWrap>:pageEnabled(active,features)?<>
       {approved&&active!=='dashboard'&&<div className="dashboard-back"><button className="btn secondary-btn" onClick={()=>go('dashboard')}><ArrowLeft size={18}/> Back to My Church</button></div>}
-      {active==='dashboard'&&(approved&&user?<PageWrap><Dashboard key={user.uid} user={user} profile={profile} events={events} specialHours={specialHours} announcements={announcements.filter(a=>!announcementExpired(a,now))} scripture={scripture} lifeSettings={lifeSettings} now={now} classes={classes} go={go} focus={navigation.section}/></PageWrap>:<Locked user={user} loading={!authResolved} onLogin={()=>{setAuthTarget('dashboard');setAuthMode('login');setAuthOpen(true);}}/>)}
+      {active==='dashboard'&&(approved&&user?<PageWrap><Dashboard key={user.uid} user={user} profile={profile} events={events} specialHours={features.calendar?specialHours:[]} announcements={announcements.filter(a=>!announcementExpired(a,now))} scripture={scripture} lifeSettings={lifeSettings} now={now} classes={classes} go={go} focus={navigation.section}/></PageWrap>:<Locked user={user} loading={!authResolved} onLogin={()=>{setAuthTarget('dashboard');setAuthMode('login');setAuthOpen(true);}}/>)}
       {active==='life'&&(approved&&user?<PageWrap><SectionTitle eyebrow="CHURCH FAMILY" title="Church Life" text="Celebrate, encourage one another, and grow together."/><ChurchLifePage key={user.uid+'-'+navigation.key} user={user} profile={profile} settings={lifeSettings} now={now} go={go} initialSection={navigation.section}/></PageWrap>:<Locked user={user} loading={!authResolved} onLogin={()=>{setAuthTarget('life');setAuthMode('login');setAuthOpen(true);}}/>)}
       {active==='announcements'&&<PageWrap><AnnouncementFeed announcements={announcements.filter(a=>!announcementExpired(a,now))} full focusId={navigation.item}/></PageWrap>}
-      {active==='fellowship'&&(approved&&user?<PageWrap><SectionTitle eyebrow="FELLOWSHIP" title="Church meals & potlucks" text="Gather around the table. Everyone is welcome, whether or not you bring something."/><FellowshipPage key={user.uid+'-'+navigation.key} user={user} profile={profile} events={events} now={now} churchInfo={churchInfo} members={reportMembers} go={go} initialManage={navigation.section==='manage'} onCancel={cancelEvent} pushReady={pushReady}/></PageWrap>:<Locked user={user} loading={!authResolved} onLogin={()=>{setAuthTarget('fellowship');setAuthMode('login');setAuthOpen(true);}}/>)}
-      {active === 'home' && <Home now={now} scripture={scripture} specialHours={specialHours} churchInfo={churchInfo} events={events} announcements={announcements.filter(a=>!announcementExpired(a,now))} go={go} content={content} openLogin={openCommunity}/>} 
-      {active === 'about' && <About now={now} content={content} specialHours={specialHours} churchInfo={churchInfo}/>}
-      {active === 'events' && <PageWrap><SectionTitle eyebrow="CHURCH CALENDAR" title="Gather, grow, and connect" text="Find upcoming events, save dates to your calendar, and let us know if you can attend."/><ChurchCalendar now={now} pushReady={pushReady} key={calendarSelection?.key||'calendar'} events={events} specialHours={specialHours} churchInfo={churchInfo} user={user} approved={approved} admin={calendarStaff} members={reportMembers} initialSelection={calendarSelection} onToggleOccurrence={toggleOccurrence} onManage={manageEvents}/></PageWrap>}
+      {active==='fellowship'&&(approved&&user?<PageWrap><SectionTitle eyebrow="FELLOWSHIP" title="Church meals & potlucks" text="Gather around the table. Everyone is welcome, whether or not you bring something."/><FellowshipPage key={user.uid+'-'+navigation.key} user={user} profile={profile} events={events} now={now} churchInfo={churchInfo} members={reportMembers} go={go} initialManage={navigation.section==='manage'} initialItem={navigation.item} onCancel={cancelEvent} pushReady={pushReady}/></PageWrap>:<Locked user={user} loading={!authResolved} onLogin={()=>{setAuthTarget('fellowship');setAuthMode('login');setAuthOpen(true);}}/>)}
+      {active === 'home' && <Home now={now} scripture={scripture} specialHours={features.calendar?specialHours:[]} churchInfo={churchInfo} events={events} announcements={announcements.filter(a=>!announcementExpired(a,now))} go={go} content={content} openLogin={openCommunity} openVolunteers={()=>{if(approved)go('volunteers');else if(user)go('dashboard');else{setAuthTarget('volunteers');setAuthMode('login');setAuthOpen(true);}}}/>} 
+      {active === 'about' && <About now={now} content={content} specialHours={features.calendar?specialHours:[]} churchInfo={churchInfo}/>}
+      {active === 'events' && <PageWrap><SectionTitle eyebrow="CHURCH CALENDAR" title="Gather, grow, and connect" text="Find upcoming events, save dates to your calendar, and let us know if you can attend."/><ChurchCalendar now={now} pushReady={pushReady} key={calendarSelection?.key||'calendar'} events={events} specialHours={features.calendar?specialHours:[]} churchInfo={churchInfo} user={user} approved={approved} admin={calendarStaff} members={reportMembers} initialSelection={calendarSelection} onToggleOccurrence={toggleOccurrence} onManage={manageEvents}/></PageWrap>}
       {active === 'giving' && <GivingPage content={content} giving={giving}/>}
       {active === 'community' && (approved&&user ? <PageWrap><SectionTitle eyebrow="MEMBER COMMUNITY" title="Church family" text="Share moments and encouragement with your church family."/><MemberCommunity key={user.uid+'-'+navigation.key} profile={profile} user={user} initialPage={['inbox','friends','profile'].includes(navigation.section)?navigation.section:'feed'}/></PageWrap> : <Locked user={user} loading={!authResolved} onLogin={() => {setAuthTarget(active);setAuthMode('login');setAuthOpen(true);}}/>)}
-      {active==='help'&&(approved&&user?<PageWrap><SectionTitle eyebrow="SERVING OUR CHURCH FAMILY" title="Helping Hands" text="Ask for help, offer your time and share useful items with one another."/><HelpBoard now={now} key={user.uid} profile={profile} user={user}/></PageWrap>:<Locked user={user} loading={!authResolved} onLogin={()=>{setAuthTarget('help');setAuthMode('login');setAuthOpen(true);}}/>)}
-      {active==='volunteers'&&(approved&&user?<PageWrap><SectionTitle eyebrow="SERVE TOGETHER" title="Volunteer opportunities" text="Choose a way to serve, confirm your shift, and check in on the day."/><VolunteerPage key={user.uid+'-'+navigation.key} profile={profile} user={user} initialMine={navigation.section==='mine'}/></PageWrap>:<Locked user={user} loading={!authResolved} onLogin={()=>{setAuthTarget('volunteers');setAuthMode('login');setAuthOpen(true);}}/>)}
+      {active==='help'&&(approved&&user?<PageWrap><SectionTitle eyebrow="SERVING OUR CHURCH FAMILY" title="Helping Hands" text="Ask for help, offer your time and share useful items with one another."/><HelpBoard initialItem={navigation.item} now={now} key={user.uid} profile={profile} user={user}/></PageWrap>:<Locked user={user} loading={!authResolved} onLogin={()=>{setAuthTarget('help');setAuthMode('login');setAuthOpen(true);}}/>)}
+      {active==='volunteers'&&(approved&&user?<PageWrap><SectionTitle eyebrow="SERVE TOGETHER" title="Volunteer opportunities" text="Choose a way to serve, confirm your shift, and check in on the day."/><VolunteerPage key={user.uid+'-'+navigation.key} profile={profile} user={user} initialMine={navigation.section==='mine'} initialItem={navigation.item} focusRefreshments={navigation.section==='refreshments'}/></PageWrap>:<Locked user={user} loading={!authResolved} onLogin={()=>{setAuthTarget('volunteers');setAuthMode('login');setAuthOpen(true);}}/>)}
       {active==='children'&&(approved&&user?<PageWrap><SectionTitle eyebrow="CHILDREN & YOUTH" title="Children’s ministry" text="Private profiles, classes, attendance and safe pickup."/><ChildrenPage key={user.uid+'-'+navigation.key} initialTab={navigation.section||'classes'} user={user} profile={profile} classes={classes} members={members} classesError={classesError}/></PageWrap>:<Locked user={user} loading={!authResolved} onLogin={()=>{setAuthTarget('children');setAuthMode('login');setAuthOpen(true);}}/>)}
       {active === 'prayer'  && (approved||REGULAR_PUBLIC ? <PageWrap><SectionTitle eyebrow="PRAYER & CARE" title="Prayer requests" text="Pray for our church family and send a request to the appropriate care team."/>{approved&&user?<PrayerForm profile={profile} user={user}/>:<button className="btn btn-dark" onClick={()=>setAuthOpen(true)}>Sign in to submit a request</button>}<PrayerList key={navigation.key} data={prayerData} profile={profile} user={user} initialCategory={navigation.section==='care'?(careRole(profile)==='pastor'?'pastor':'counseling'):navigation.section==='regular'?'regular':'all'} autoScroll={['care','regular'].includes(navigation.section)}/></PageWrap> : <Locked user={user} loading={!authResolved} onLogin={() => {setAuthTarget(active);setAuthMode('login');setAuthOpen(true);}}/>)}
-      {active === 'profile' && (user && profile ? <PageWrap><SectionTitle eyebrow="YOUR ACCOUNT" title="My profile" text="Keep your contact information up to date."/>{approved&&<AccountPhotoEditor user={user} profile={profile}/>} {approved&&<CelebrationEditor user={user} profile={profile}/>}<section className="admin-panel profile-panel"><ProfileEditor key={user.uid} profile={profile} loginEmail={user.email} own onSave={payload=>saveProfile(user.uid,payload)}/></section><PasswordEditor key={user.uid} user={user}/>{approved&&<NotificationSettings device={notificationDevice} admin={admin}/>}</PageWrap> : <Locked user={user} loading={!authResolved} onLogin={()=>setAuthOpen(true)}/>)}
-      {active === 'admin' && (staff ? <AdminPage openLife={()=>go('life',{section:'manage'})} videoEnabled={videoEnabled} openFellowship={()=>go('fellowship',{section:'manage'})} focusSection={navigation.section} navigationKey={navigation.key} classes={classes} reportMembers={reportMembers} saveAccess={saveMemberAccess} changeStatus={changeMemberStatus} accountAction={accountAction} serverReady={accountReady} openChildren={()=>go('children')} now={now} scripture={scripture} saveScripture={async values=>{await setDoc(doc(db,'siteSettings','public'),{scripture:values},{merge:true});flash('Scripture settings updated.');}} content={content} saveContent={saveContent} pushReady={pushReady} prayerData={prayerData} actorProfile={profile} actorUser={user} openPrayers={()=>go('prayer')} updateCareRole={updateCareRole} adminResetPassword={adminResetPassword} calendarFocus={calendarAdminFocus} saveEvent={saveEvent} cancelEvent={cancelEvent} actorRole={profile.role} saveProfile={saveProfile} specialHours={specialHours} changeSpecialHours={changeSpecialHours} saveAnnouncement={saveAnnouncement} deleteAnnouncement={deleteAnnouncement} currentUserId={user?.uid} churchInfo={churchInfo} saveChurchInfo={saveChurchInfo} members={members} events={events} announcements={archiveAnnouncements.length?archiveAnnouncements:announcements} approveMember={approveMember} updateMemberRole={updateMemberRole} createItem={createItem} saveGiving={saveGiving} giving={giving}/> : <Locked user={user} loading={!authResolved} onLogin={() => {setAuthTarget(active);setAuthMode('login');setAuthOpen(true);}}/>)}
-    </main>
-    <footer><div className="footer-inner"><div className="footer-brand"><span className="brand-mark"><Church size={21}/></span><div><b>Zephyr Baptist Church</b><small>Growing in faith. Serving our neighbors.</small></div></div><div className="footer-links"><button onClick={() => go('about')}>About</button><button onClick={() => go('events')}>Events</button><button onClick={() => go('giving')}>Giving</button></div><div className="footer-contact"><span>{churchInfo.address}</span><a href={`tel:${churchInfo.phone.replace(/[^+\d]/g, '')}`}>{churchInfo.phone}</a><a href={`mailto:${churchInfo.email}`}>{churchInfo.email}</a></div></div><div className="footer-credit"><p><span>" I-Lee "</span> Designed. <span>BG</span> Built</p><small>© {new Date().getFullYear()} Zephyr Baptist Church</small></div></footer>
+      {active === 'profile' && (user && profile ? <PageWrap><SectionTitle eyebrow="YOUR ACCOUNT" title="My profile" text="Keep your contact information up to date."/>{approved&&<AccountPhotoEditor user={user} profile={profile}/>} {approved&&features.celebrations&&<CelebrationEditor user={user} profile={profile}/>}<section className="admin-panel profile-panel"><ProfileEditor key={user.uid} profile={profile} loginEmail={user.email} own onSave={payload=>saveProfile(user.uid,payload)}/></section><PasswordEditor key={user.uid} user={user}/>{approved&&features.notifications&&<NotificationSettings device={notificationDevice} admin={admin}/>}</PageWrap> : <Locked user={user} loading={!authResolved} onLogin={()=>setAuthOpen(true)}/>)}
+      {active === 'admin' && (staff ? <AdminPage featureSettings={featureSettings} featureReady={featureReady} go={go} focusItem={navigation.item} openLife={()=>go('life',{section:'manage'})} videoEnabled={videoEnabled} openFellowship={()=>go('fellowship',{section:'manage'})} focusSection={navigation.section} navigationKey={navigation.key} classes={classes} reportMembers={reportMembers} saveAccess={saveMemberAccess} changeStatus={changeMemberStatus} accountAction={accountAction} serverReady={accountReady} openChildren={()=>go('children')} now={now} scripture={scripture} saveScripture={async values=>{await setDoc(doc(db,'siteSettings','public'),{scripture:values},{merge:true});flash('Scripture settings updated.');}} content={content} saveContent={saveContent} pushReady={pushReady} prayerData={prayerData} actorProfile={profile} actorUser={user} openPrayers={()=>go('prayer')} updateCareRole={updateCareRole} adminResetPassword={adminResetPassword} calendarFocus={calendarAdminFocus} saveEvent={saveEvent} cancelEvent={cancelEvent} actorRole={profile.role} saveProfile={saveProfile} specialHours={features.calendar?specialHours:[]} changeSpecialHours={changeSpecialHours} saveAnnouncement={saveAnnouncement} deleteAnnouncement={deleteAnnouncement} currentUserId={user?.uid} churchInfo={churchInfo} saveChurchInfo={saveChurchInfo} members={members} events={events} announcements={archiveAnnouncements.length?archiveAnnouncements:announcements} approveMember={approveMember} updateMemberRole={updateMemberRole} createItem={createItem} saveGiving={saveGiving} giving={giving}/> : <Locked user={user} loading={!authResolved} onLogin={() => {setAuthTarget(active);setAuthMode('login');setAuthOpen(true);}}/>)}
+    </>:<PageWrap><p>This feature is currently turned off.</p><button className="btn btn-dark" onClick={()=>go(approved?'dashboard':'home')}>Go back</button></PageWrap>}</main>
+    <footer><div className="footer-inner"><div className="footer-brand"><span className="brand-mark"><Church size={21}/></span><div><b>Zephyr Baptist Church</b><small>Growing in faith. Serving our neighbors.</small></div></div><div className="footer-links"><button onClick={() => go('about')}>About</button>{features.calendar&&<button onClick={() => go('events')}>Events</button>}{features.giving&&<button onClick={() => go('giving')}>Giving</button>}</div><div className="footer-contact"><span>{churchInfo.address}</span><a href={`tel:${churchInfo.phone.replace(/[^+\d]/g, '')}`}>{churchInfo.phone}</a><a href={`mailto:${churchInfo.email}`}>{churchInfo.email}</a></div></div><div className="footer-credit"><p><span>" I-Lee "</span> Designed. <span>BG</span> Built</p><small>© {new Date().getFullYear()} Zephyr Baptist Church</small></div></footer>
     {approved&&<MobileMemberNav active={active} go={go} onMore={()=>{setMobileMenu(v=>!v);window.scrollTo({top:0,behavior:'smooth'});}}/>}
     {authOpen && <AuthModal mode={authMode} setMode={setAuthMode} onClose={() => {setAuthOpen(false);setAuthTarget(null);}} onLogin={login} onRegister={register} onGoogle={googleLogin} onReset={resetPassword} busy={authBusy}/>}
-  </div>;
+  </div></FeaturesContext.Provider>;
 }
 function isAdmin(p) { return p?.status === 'approved' && (p.role === 'admin' || p.role === 'owner'); }
 function authError(e) { const map = { 'auth/email-already-in-use': 'That email address already has an account.', 'auth/invalid-credential': 'Email or password is incorrect.', 'auth/weak-password': 'Choose a password with at least 6 characters.', 'auth/popup-closed-by-user': 'The sign-in window was closed.' }; return map[e.code] || e.message || 'Something went wrong.'; }
 function SectionTitle({ eyebrow, title, text }) { return <div className="section-title"><span>{eyebrow}</span><h2>{title}</h2>{text && <p>{text}</p>}</div>; }
-function Home({now,scripture,content, specialHours, churchInfo, events, announcements, go, openLogin }) {
-  const upcoming = upcomingEvents(events,specialHours).filter(e=>!occurrenceEnded(e,now)).slice(0,3);
-  return <><section className="hero"><div className="hero-content"><span className="eyebrow light"><Leaf size={14}/> {content.heroEyebrow}</span><h1>{content.heroHeading}<br/><em>{content.heroAccent}</em></h1><p>{content.heroText}</p><div className="hero-actions"><button className="btn btn-light" onClick={() => go('about')}>Plan a visit <ArrowRight size={17}/></button><button className="btn btn-outline-light" onClick={openLogin}>My Church</button></div></div><figure className="hero-photo"><div className="photo-crop"><img src="/images/zephyr-church.webp" alt="The historic red brick Zephyr Baptist Church building and steeple in Zephyr, Texas" width="1000" height="1500" fetchPriority="high"/></div><figcaption>Zephyr Baptist Church · Zephyr, Texas</figcaption></figure></section>
-    <section className="welcome-section"><div className="welcome-copy"><span className="eyebrow">WELCOME HOME</span><h2>{content.welcomeHeading}</h2><p>{content.welcomeText}</p><button className="text-link" onClick={() => go('about')}>Get to know us <ArrowRight size={16}/></button></div><div className="visit-summary"><h3>Worship &amp; service hours</h3><ServiceHours info={churchInfo}/><SpecialHoursPublic entries={specialHours} now={now}/><a className="text-link" href={directionsUrl(churchInfo.address)} target="_blank" rel="noreferrer"><MapPin size={16}/>{churchInfo.address} <ArrowRight size={16}/></a></div></section>
-    <DailyScripture settings={scripture} now={now}/>
-    <AnnouncementFeed announcements={announcements}/>
-    <section className="three-cards"><div className="info-card"><span className="card-icon"><Clock/></span><h3>{content.card1Title}</h3><p>{content.card1Text}</p><button onClick={() => go('about')}>{content.card1Button} <ArrowRight size={15}/></button></div><div className="info-card"><span className="card-icon"><CalendarDays/></span><h3>{content.card2Title}</h3><p>{content.card2Text}</p><button onClick={() => go('events')}>{content.card2Button} <ArrowRight size={15}/></button></div><div className="info-card"><span className="card-icon"><Heart/></span><h3>{content.card3Title}</h3><p>{content.card3Text}</p><button onClick={() => go('giving')}>{content.card3Button} <ArrowRight size={15}/></button></div></section>
-    <section className="events-preview"><div className="split-heading"><SectionTitle eyebrow="MAKE CONNECTIONS" title={content.eventHeading} text={content.eventText}/><button className="text-link" onClick={() => go('events')}>View all events <ArrowRight size={16}/></button></div>{upcoming.length ? <div className="event-grid">{upcoming.map(ev => <EventCard key={ev.key} event={ev} onOpen={event=>go('events',event)}/>)}</div> : <div className="empty-state"><CalendarDays/><b>Church events will appear here.</b><span>Check back soon for upcoming gatherings.</span></div>}</section>
-    <section className="join-band"><div><span className="eyebrow light">YOU ARE WELCOME HERE</span><h2>{content.joinHeading}<br/><em>{content.joinAccent}</em></h2></div><button className="btn btn-light" onClick={() => go('about')}>Find out more <ArrowRight size={17}/></button></section>
-  </>;
+export function Home({now,scripture,content,specialHours,churchInfo,events,announcements,go,openLogin,openVolunteers}) {
+ const features=useFeatures(),upcoming=features.calendar?upcomingEvents(events,specialHours).filter(e=>!occurrenceEnded(e,now)&&!e.cancelled).slice(0,4):[];
+ return <div className="public-home">
+  <section className="hero home-hero"><div className="hero-content"><span className="eyebrow light">{content.heroEyebrow}</span><h1>{content.heroHeading}<br/><em>{content.heroAccent}</em></h1><p>{content.heroText}</p><div className="hero-actions"><button className="btn btn-light" onClick={()=>document.getElementById('home-service-times')?.scrollIntoView({behavior:'smooth'})}>Service times <ArrowRight size={17}/></button><button className="btn btn-outline-light" onClick={openLogin}>My Church</button></div></div><figure className="hero-photo"><img src="/images/zephyr-church.webp" alt="Zephyr Baptist Church’s historic red brick building and steeple" width="1000" height="1500" fetchPriority="high"/></figure></section>
+  <section id="home-service-times" className="home-service-strip" aria-label="Church service times and location"><div><Clock/><span><b>Sunday worship</b><small>{churchInfo.sundayMorning}</small><small>Evening: {churchInfo.sundayEvening}</small></span></div><div><CalendarDays/><span><b>Wednesday gathering</b><small>{churchInfo.wednesday}</small></span></div><a href={directionsUrl(churchInfo.address)} target="_blank" rel="noreferrer"><MapPin/><span><b>Visit us</b><small>{churchInfo.address}</small></span><ArrowRight size={16}/></a></section>
+  {features.calendar&&specialHours.length>0&&<section className="home-special"><SpecialHoursPublic entries={specialHours} now={now}/></section>}
+  <section className="welcome-section"><div className="welcome-copy"><span className="eyebrow">WELCOME HOME</span><h2>{content.welcomeHeading}</h2><p>{content.welcomeText}</p><button className="text-link" onClick={()=>go('about')}>Get to know us <ArrowRight size={16}/></button></div><div className="visit-summary"><h3>Come worship with us</h3><ServiceHours info={churchInfo}/><a className="text-link" href={directionsUrl(churchInfo.address)} target="_blank" rel="noreferrer"><MapPin size={16}/> Get directions <ArrowRight size={16}/></a></div></section>
+  {features.announcements&&<AnnouncementFeed announcements={announcements}/>}
+  {(features.calendar||features.scripture)&&<section className="home-happening"><div className="split-heading"><SectionTitle eyebrow="FROM THE CHURCH" title="What's happening"/>{features.calendar&&<button className="text-link" onClick={()=>go('events')}>View calendar <ArrowRight size={16}/></button>}</div><div className={'happening-grid'+(!features.scripture?' no-verse':'')+(!features.calendar?' verse-only':'')}>{features.calendar&&<div className="featured-events">{upcoming.slice(0,2).map(ev=><article key={ev.key} className="featured-event">{ev.photos?.[0]?.src&&<img className="featured-event-photo" src={ev.photos[0].src} alt={ev.photos[0].alt||ev.title} loading="lazy"/>}<div className="featured-event-copy"><div className="event-date"><b>{Number(ev.date.slice(8))}</b><span>{new Date(ev.date+'T12:00:00Z').toLocaleDateString('en-US',{month:'short',timeZone:'UTC'})}</span></div><div><small>{ev.category||'Upcoming event'}</small><h3>{ev.title}</h3><p>{formatDate(ev.date)} · {eventTime(ev)}</p><button className="text-link" onClick={()=>go('events',ev)}>See details <ArrowRight size={15}/></button></div></div></article>)}{!upcoming.length&&<div className="empty-state"><CalendarDays/><b>Upcoming gatherings will appear here.</b><span>Check back for church events.</span></div>}</div>}{features.scripture&&<DailyScripture settings={scripture} now={now}/>}</div></section>}
+  {features.volunteer&&<section className="join-band serve-band"><div><span className="eyebrow light">SERVE WITH US</span><h2>Find a place to make a difference.</h2></div><button className="btn btn-light" onClick={openVolunteers}>Volunteer opportunities <ArrowRight size={17}/></button></section>}
+  {features.calendar&&upcoming.length>0&&<section className="events-preview home-event-list"><div className="split-heading"><SectionTitle eyebrow="CHURCH CALENDAR" title={content.eventHeading} text={content.eventText}/><button className="text-link" onClick={()=>go('events')}>All events <ArrowRight size={16}/></button></div>{upcoming.map(ev=><button className="home-event-row" key={ev.key} onClick={()=>go('events',ev)}><div className="event-date"><b>{Number(ev.date.slice(8))}</b><span>{new Date(ev.date+'T12:00:00Z').toLocaleDateString('en-US',{month:'short',timeZone:'UTC'})}</span></div><div><b>{ev.title}</b><small>{formatDate(ev.date)} · {eventTime(ev)}{ev.location?' · '+ev.location:''}</small></div><ArrowRight size={19}/></button>)}</section>}
+  <section className="three-cards"><div className="info-card"><span className="card-icon"><Clock/></span><h3>{content.card1Title}</h3><p>{content.card1Text}</p><button onClick={()=>go('about')}>{content.card1Button} <ArrowRight size={15}/></button></div>{features.calendar&&<div className="info-card"><span className="card-icon"><CalendarDays/></span><h3>{content.card2Title}</h3><p>{content.card2Text}</p><button onClick={()=>go('events')}>{content.card2Button} <ArrowRight size={15}/></button></div>}{features.giving&&<div className="info-card"><span className="card-icon"><Heart/></span><h3>{content.card3Title}</h3><p>{content.card3Text}</p><button onClick={()=>go('giving')}>{content.card3Button} <ArrowRight size={15}/></button></div>}</section>
+  <section className="home-visit"><div><span className="eyebrow light">VISIT US</span><h2>{content.joinHeading}<br/>{content.joinAccent}</h2><p>Zephyr, Texas</p></div><div className="home-visit-card"><span className="eyebrow">ZEPHYR BAPTIST CHURCH</span><h3>{churchInfo.address}</h3><a href={`tel:${churchInfo.phone.replace(/[^+\d]/g,'')}`}>{churchInfo.phone}</a><div className="editor-actions"><a className="btn btn-dark" href={directionsUrl(churchInfo.address)} target="_blank" rel="noreferrer">Get directions <ArrowRight size={17}/></a><InstallHelp/></div></div></section>
+ </div>;
+}
+function InstallHelp(){
+ const [prompt,setPrompt]=useState(()=>typeof window!=='undefined'?window.littlezbcInstallPrompt||null:null),[show,setShow]=useState(false);
+ useEffect(()=>{const handler=e=>{e.preventDefault();window.littlezbcInstallPrompt=e;setPrompt(e);};window.addEventListener('beforeinstallprompt',handler);return()=>window.removeEventListener('beforeinstallprompt',handler);},[]);
+ async function install(){if(!prompt){setShow(v=>!v);return;}try{await prompt.prompt();await prompt.userChoice;}finally{window.littlezbcInstallPrompt=null;setPrompt(null);}}
+ return <div className="install-help"><button className="btn secondary-btn" onClick={install}>Add to home screen</button>{show&&<p className="muted">On iPhone, open in Safari, press Share, then Add to Home Screen. On Android, use the browser menu and choose Install app or Add to Home screen. Availability depends on your device and browser.</p>}</div>;
 }
 function About({now,content, specialHours, churchInfo }) { return <PageWrap><SectionTitle eyebrow="OUR CHURCH" title={content.aboutHeading} text={content.aboutText}/><div className="about-layout"><div className="about-quote">{content.quote}<small>{content.quoteReference}</small></div><div><h3>{content.inviteHeading}</h3><p>{content.inviteText}</p><p>{content.inviteText2}</p><div className="visit-details"><div><Clock/><div className="visit-hours-detail"><b>Worship gatherings</b><ServiceHours info={churchInfo}/><SpecialHoursPublic entries={specialHours} now={now}/></div></div><div><MapPin/><span><b>Find us</b><small>{churchInfo.address}</small></span></div><div><Phone/><span><b>Call the church</b><a href={`tel:${churchInfo.phone.replace(/[^+\d]/g, '')}`}>{churchInfo.phone}</a></span></div><div><Mail/><span><b>Email the church</b><a href={`mailto:${churchInfo.email}`}>{churchInfo.email}</a></span></div></div><a className="text-link" href={directionsUrl(churchInfo.address)} target="_blank" rel="noreferrer">Get directions <ArrowRight size={16}/></a></div></div></PageWrap>; }
 function directionsUrl(address) { return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent('Zephyr Baptist Church, ' + address); }
@@ -443,21 +463,23 @@ function ChurchInfoForm({ info, onSave }) {
 function PageWrap({ children }) { return <div className="page-wrap">{children}</div>; }
 function GivingPage({content, giving }) { const links = [{ name:'Zelle', url:giving.zelle, note:'Give using Zelle through your banking app.' },{ name:'PayPal', url:giving.paypal, note:'Give securely through PayPal.' },{ name:'Online giving', url:giving.stripe, note:'Use the church online giving link.' }]; return <PageWrap><SectionTitle eyebrow="GENEROSITY" title={content.givingHeading} text={content.givingText}/><div className="giving-intro"><Heart size={35}/><p>{content.givingIntro}</p></div><div className="giving-grid">{links.map(l => <div className="giving-card" key={l.name}><span className="card-icon"><Heart/></span><h3>{l.name}</h3><p>{l.note}</p>{l.url ? <a className="btn btn-dark" href={l.url} target="_blank" rel="noreferrer">Give with {l.name} <ArrowRight size={16}/></a> : <span className="not-configured">Link will be provided by the church.</span>}</div>)}</div><p className="fine-print">Never send cash, card details, passwords, or banking credentials through this website. Use only the official giving links provided by the church.</p></PageWrap>; }
 function Locked({onLogin,user,loading}) { return <PageWrap><div className="locked"><ShieldCheck size={42}/><h2>Members area</h2><p>This area is available to church members whose accounts have been approved by an administrator.</p>{loading?<p>Restoring your session…</p>:user?<p>Your account is signed in. If you are awaiting approval, please ask a church administrator.</p>:<button className="btn btn-dark" onClick={onLogin}>Sign in or request access</button>}</div></PageWrap>; }
-function AdminPage({openLife,videoEnabled,openFellowship,focusSection,navigationKey,classes,reportMembers,saveAccess,changeStatus,accountAction,serverReady,openChildren,now,scripture,saveScripture,content,saveContent,pushReady,prayerData,actorProfile,actorUser,openPrayers,adminResetPassword,calendarFocus,saveEvent,cancelEvent,saveProfile,churchInfo,saveChurchInfo,specialHours,changeSpecialHours,members,events,announcements,approveMember,currentUserId,saveAnnouncement,deleteAnnouncement,saveGiving,giving}){
+function AdminPage({featureSettings,featureReady,go,focusItem,openLife,videoEnabled,openFellowship,focusSection,navigationKey,classes,reportMembers,saveAccess,changeStatus,accountAction,serverReady,openChildren,now,scripture,saveScripture,content,saveContent,pushReady,prayerData,actorProfile,actorUser,openPrayers,adminResetPassword,calendarFocus,saveEvent,cancelEvent,saveProfile,churchInfo,saveChurchInfo,specialHours,changeSpecialHours,members,events,announcements,approveMember,currentUserId,saveAnnouncement,deleteAnnouncement,saveGiving,giving}){
  const [editAnnouncement,setEditAnnouncement]=useState(null);
- useEffect(()=>{if(!focusSection)return;const labels={members:'Members & approvals',announcements:'Announcements',calendar:'Church calendar',volunteers:'Volunteer management',specialHours:'Special events & hours',churchInfo:'Church information & hours',scripture:'Daily scripture',content:'Website wording',giving:'Giving links',notifications:'Push notifications',helpModerate:'Helping Hands & Give & Share'};const label=labels[focusSection];if(!label)return;const target=[...document.querySelectorAll('main details > summary')].find(e=>e.textContent.trim().includes(label));if(target){target.parentElement.open=true;requestAnimationFrame(()=>target.scrollIntoView({block:'start',behavior:'smooth'}));}},[focusSection,navigationKey]);
- const admin=isFullAdmin(actorProfile),can=key=>hasPermission(actorProfile,key);
+ useEffect(()=>{if(!focusSection)return;const labels={features:'Feature management',members:'Members & approvals',announcements:'Announcements',calendar:'Church calendar',volunteers:'Volunteer management',specialHours:'Special events & hours',churchInfo:'Church information & hours',scripture:'Daily scripture',content:'Website wording',giving:'Giving links',notifications:'Push notifications',helpModerate:'Helping Hands & Give & Share'};const label=labels[focusSection];if(!label)return;const target=[...document.querySelectorAll('main details > summary')].find(e=>e.textContent.trim().includes(label));if(target){target.parentElement.open=true;requestAnimationFrame(()=>target.scrollIntoView({block:'start',behavior:'smooth'}));}},[focusSection,navigationKey]);
+ const features=useFeatures(),admin=isFullAdmin(actorProfile),can=key=>hasPermission(actorProfile,key)&&(!permissionModule(key)||features[permissionModule(key)])&&(key!=='engagement'||pageEnabled('life',features));
  const pending=members.filter(m=>m.status==='pending'),directory=memberDirectoryAccess(actorProfile);
  const canArchive=['calendar','specialHours','volunteer','announcements'].some(can);
  return <PageWrap><SectionTitle eyebrow={admin?'ADMINISTRATION':'CHURCH STAFF'} title="Church dashboard" text="Manage the areas you have been assigned."/>
+ {admin&&<FeatureManager settings={featureSettings} ready={featureReady}/>}
  {directory&&<div className="admin-stats"><div><b>{members.filter(m=>m.status!=='deleted').length}</b><span>Member accounts</span></div><div><b>{pending.length}</b><span>Awaiting approval</span></div><div><b>{upcomingEvents(events,specialHours).length}</b><span>Upcoming dates (1 year)</span></div></div>}
+ <AdminOverview user={actorUser} profile={actorProfile} events={events} specialHours={features.calendar?specialHours:[]} now={now} members={reportMembers} go={go}/>
  {directory&&<MemberManager actorProfile={actorProfile} resetPassword={adminResetPassword} saveProfile={saveProfile} members={members} approveMember={approveMember} currentUserId={currentUserId} saveAccess={saveAccess} changeStatus={changeStatus} accountAction={accountAction} serverReady={serverReady} classes={classes}/>}
- <details className="admin-panel collapsible-panel"><summary><span className="panel-heading"><Users size={19}/> Children’s ministry</span><span className="panel-summary">Classes &amp; private records</span></summary><div className="panel-body"><p className="muted">Access assigned classes and linked children according to your permissions.</p><button className="btn btn-dark" onClick={openChildren}>Open children’s ministry</button></div></details>
- {(can('prayerModerate')||['pastor','counselor'].includes(careRole(actorProfile)))&&<details className="admin-panel collapsible-panel"><summary><span className="panel-heading"><Heart size={19}/> Prayer requests</span><span className="panel-summary">{prayerData.rows.filter(r=>r.status!=='archived').length} available</span></summary><div className="panel-body"><PrayerList compact data={prayerData} profile={actorProfile} user={actorUser} onOpen={openPrayers}/></div></details>}
+ {features.children&&<details className="admin-panel collapsible-panel"><summary><span className="panel-heading"><Users size={19}/> Children’s ministry</span><span className="panel-summary">Classes &amp; private records</span></summary><div className="panel-body"><p className="muted">Access assigned classes and linked children according to your permissions.</p><button className="btn btn-dark" onClick={openChildren}>Open children’s ministry</button></div></details>}
+ {features.prayer&&(can('prayerModerate')||['pastor','counselor'].includes(careRole(actorProfile)))&&<details className="admin-panel collapsible-panel"><summary><span className="panel-heading"><Heart size={19}/> Prayer requests</span><span className="panel-summary">{prayerData.rows.filter(r=>r.status!=='archived').length} available</span></summary><div className="panel-body"><PrayerList compact data={prayerData} profile={actorProfile} user={actorUser} onOpen={openPrayers}/></div></details>}
  {can('content')&&<ContentEditor content={content} onSave={saveContent}/>}
- {can('engagement')&&<details className="admin-panel collapsible-panel"><summary><span className="panel-heading"><Heart size={19}/> Church Life</span><span className="panel-summary">Celebrations, testimonies, polls & trivia</span></summary><div className="panel-body"><button className="btn btn-dark" onClick={openLife}>Manage Church Life</button></div></details>}
- {can('fellowship')&&<details className="admin-panel collapsible-panel"><summary><span className="panel-heading"><Users size={19}/> Fellowship meals &amp; potlucks</span></summary><div className="panel-body"><button className="btn btn-dark" onClick={openFellowship}>Manage fellowship meals</button></div></details>}{admin&&<VideoSettings enabled={videoEnabled}/>}
- {can('volunteer')&&<VolunteerAdmin now={now} profile={actorProfile} user={actorUser} members={reportMembers}/>}
+ {can('engagement')&&<details className="admin-panel collapsible-panel"><summary><span className="panel-heading"><Heart size={19}/> Church Life</span><span className="panel-summary">Enabled member activities</span></summary><div className="panel-body"><div className="editor-actions"><button className="btn btn-dark" onClick={openLife}>Manage Church Life</button>{features.trivia&&<button className="btn secondary-btn" onClick={()=>go('life',{section:'manage-trivia'})}>Manage Bible trivia</button>}</div></div></details>}
+ {can('fellowship')&&<details className="admin-panel collapsible-panel"><summary><span className="panel-heading"><Users size={19}/> Fellowship meals &amp; potlucks</span></summary><div className="panel-body"><button className="btn btn-dark" onClick={openFellowship}>Manage fellowship meals</button></div></details>}
+ {can('volunteer')&&<VolunteerAdmin focusId={focusItem} now={now} profile={actorProfile} user={actorUser} members={reportMembers}/>}
  {can('helpModerate')&&<HelpBoardAdmin now={now} user={actorUser} pushReady={pushReady}/>}
  {can('notifications')&&<NotificationAdmin ready={pushReady} user={actorUser}/>}
  {can('churchInfo')&&<ChurchInfoForm info={churchInfo} onSave={saveChurchInfo}/>}
@@ -465,9 +487,10 @@ function AdminPage({openLife,videoEnabled,openFellowship,focusSection,navigation
  {can('scripture')&&<ScriptureAdmin settings={scripture} onSave={saveScripture}/>}
  {can('calendar')&&<EventManager now={now} members={reportMembers} pushReady={pushReady} events={events} churchInfo={churchInfo} focus={calendarFocus} onSave={saveEvent} onCancel={cancelEvent}/>}
  {can('announcements')&&<AnnouncementEditor videoEnabled={videoEnabled} now={now} editRequest={editAnnouncement} pushReady={pushReady} announcements={announcements} onSave={saveAnnouncement} onDelete={deleteAnnouncement}/>}
- {canArchive&&<Archives events={events} specialHours={specialHours} announcements={announcements} members={reportMembers} user={actorUser} profile={actorProfile} now={now} onRestore={cancelEvent} onRemoveHours={entry=>changeSpecialHours({kind:'remove',entry})} onDeleteAnnouncement={deleteAnnouncement} onEditAnnouncement={id=>setEditAnnouncement({id})}/>}
+ {canArchive&&<Archives events={events} specialHours={features.calendar?specialHours:[]} announcements={announcements} members={reportMembers} user={actorUser} profile={actorProfile} now={now} onRestore={cancelEvent} onRemoveHours={entry=>changeSpecialHours({kind:'remove',entry})} onDeleteAnnouncement={deleteAnnouncement} onEditAnnouncement={id=>setEditAnnouncement({id})}/>}
  {can('giving')&&<details className="admin-panel collapsible-panel"><summary><span className="panel-heading"><Heart size={19}/> Giving links</span><span className="panel-summary">Zelle, PayPal, online giving</span></summary><div className="panel-body"><form className="stack-form" onSubmit={saveGiving}><label>Zelle link or instructions<input name="zelle" defaultValue={giving.zelle}/></label><label>PayPal URL<input name="paypal" defaultValue={giving.paypal}/></label><label>Stripe / online giving URL<input name="stripe" defaultValue={giving.stripe}/></label><button className="btn btn-dark">Save giving links</button></form></div></details>}
  <p className="security-note"><ShieldCheck size={17}/> Permissions are assigned by administrators and enforced by Firestore. Never share private member or child information publicly.</p></PageWrap>;
 }
 
-createRoot(document.getElementById('root')).render(<App/>);
+if(typeof window!=='undefined'){window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();window.littlezbcInstallPrompt=e;});
+createRoot(document.getElementById('root')).render(<App/>);}

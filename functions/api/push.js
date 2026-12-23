@@ -1,3 +1,4 @@
+import {decodeFeatureDocument,effectiveFeatures,notificationEnabled} from '../../src/features.js';
 // Cloudflare Pages Function. This file is server-only: NEVER import it in src.
 // FIREBASE_SERVICE_ACCOUNT is a Cloudflare encrypted secret, not a VITE_ variable.
 const TOKEN_URL='https://oauth2.googleapis.com/token';
@@ -107,7 +108,12 @@ export async function onRequestPost({request,env}){
     // Read Firestore with the caller's Firebase ID token, so the sender's
     // service account cannot bypass any confidential prayer or profile rules.
     const idToken=actor.admin?request.headers.get('Authorization').slice(7):await restrictedReader(env,c.project_id);
-    const access=await serviceToken(c),base=firestoreBase(c.project_id);
+    const base=firestoreBase(c.project_id);
+    const setting=await fetch(base+'/siteSettings/features',{headers:bearer(idToken)});
+    if(!setting.ok&&setting.status!==404)throw Error('Unable to verify church features.');
+    const features=effectiveFeatures(decodeFeatureDocument(setting.ok?await setting.json():null));
+    if(!features.notifications||(!message.test&&!notificationEnabled(message.kind,features)))return reply({error:'This notification feature is turned off.'},403);
+    const access=await serviceToken(c);
     // Small pages fit Cloudflare's free-plan per-request subrequest budget.
     // Two extra calls per eligible device (approval check + FCM send).
     const q=new URLSearchParams({pageSize:'15'});

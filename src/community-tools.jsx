@@ -1,3 +1,4 @@
+import {useFeatures} from './feature-tools';
 import {VideoLinks} from './video-tools';
 import {markSeen,microStamp} from './dashboard';
 import {hasPermission} from './permissions';
@@ -67,16 +68,18 @@ function Comment({postId,comment,user,profile,people=[]}){
   return <article className="community-comment"><CommunityAvatar small person={people.find(p=>p.id===comment.createdBy)} name={who(comment)}/><div className="comment-content"><div className="comment-bubble"><b>{who(comment)}</b>{edit?<form onSubmit={change}><textarea aria-label="Edit comment" maxLength={500} required value={body} onChange={e=>setBody(e.target.value)} disabled={busy}/><div className="editor-actions"><button className="btn btn-dark btn-small" disabled={busy}>Save</button><button type="button" className="btn secondary-btn btn-small" onClick={()=>setEdit(false)} disabled={busy}>Cancel</button></div></form>:<p>{comment.body}</p>}</div><div className="comment-meta"><small>{dateText(comment.createdAt)}</small>{own&&!edit&&<button type="button" onClick={()=>{setBody(comment.body);setEdit(true);}}>Edit</button>}{(own||admin)&&<button type="button" disabled={busy} onClick={remove}>Delete</button>}</div>{error&&<p role="alert" className="field-error">{error}</p>}</div></article>;
 }
 function Comments({post,user,profile,comments,loading,people=[]}){
+ const features=useFeatures();
   const [body,setBody]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[count,setCount]=useState(30);
   async function submit(e){e.preventDefault();const text=body.trim();if(!text)return;setBusy(true);setError('');try{
     const ref=doc(collection(db,'posts',post.id,'comments')),batch=writeBatch(db);
-    batch.set(ref,{...identity(profile,user),body:text});queueActivity(batch,post,user,'comment',ref.id);await batch.commit();setBody('');
+    batch.set(ref,{...identity(profile,user),body:text});if(features.notifications)queueActivity(batch,post,user,'comment',ref.id);await batch.commit();setBody('');
   }catch(e){setError(e.message||'Could not send comment.');}finally{setBusy(false);}}
   return <div className="community-comments">{loading?<p className="muted">Loading comments…</p>:comments.length?<>{comments.length>count&&<button type="button" className="text-link" onClick={()=>setCount(n=>n+30)}>Load older comments ({comments.length-count} more)</button>}{comments.slice(0,count).reverse().map(c=><Comment key={c.id} postId={post.id} comment={c} profile={profile} user={user} people={people}/>)}</>:<p className="muted">Be the first to comment.</p>}
     <form className="comment-form" onSubmit={submit}><CommunityAvatar small person={people.find(p=>p.id===user.uid)} name={profile.name}/><textarea aria-label="Write a comment" placeholder="Write a comment…" value={body} maxLength={500} onChange={e=>setBody(e.target.value)} disabled={busy} required/><button className="btn btn-dark" type="submit" aria-label="Send comment" disabled={busy||!body.trim()}><Send size={18}/></button></form>{error&&<p className="field-error" role="alert">{error}</p>}
   </div>;
 }
 function PostCard({post,profile,user,onProfile,people=[]}){
+ const features=useFeatures();
   const [reactions,setReactions]=useState([]),[reactionLoaded,setReactionLoaded]=useState(false),[comments,setComments]=useState([]),[commentLoaded,setCommentLoaded]=useState(false),[showComments,setShowComments]=useState(false),[showReactions,setShowReactions]=useState(''),[editing,setEditing]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('');
   const [seen,setSeen]=useState(()=>readSeen(user.uid,post.id));
   const own=post.createdBy===user.uid,admin=isAdmin(profile);
@@ -93,7 +96,7 @@ function PostCard({post,profile,user,onProfile,people=[]}){
   async function react(kind){if(busy||!reactionLoaded)return;setBusy(true);setError('');try{
     const ref=doc(db,'posts',post.id,'reactions',user.uid);
     if(mine===kind)await deleteDoc(ref);
-    else{const batch=writeBatch(db);batch.set(ref,{kind,authorName:profile.name||'Church member',updatedAt:serverTimestamp()});queueActivity(batch,post,user,'reaction',user.uid);await batch.commit();}
+    else{const batch=writeBatch(db);batch.set(ref,{kind,authorName:profile.name||'Church member',updatedAt:serverTimestamp()});if(features.notifications)queueActivity(batch,post,user,'reaction',user.uid);await batch.commit();}
   }catch(e){setError(e.message||'Could not save reaction.');}finally{setBusy(false);}}
   async function remove(){if(!window.confirm('Remove this community post? Its comments and reactions will no longer be accessible.'))return;setBusy(true);setError('');try{await deleteDoc(doc(db,'posts',post.id));}catch(e){setError(e.message);}finally{setBusy(false);}}
   if(editing)return <PostEditor profile={profile} user={user} post={post} people={people} onDone={()=>setEditing(false)}/>;

@@ -1,3 +1,4 @@
+import {DEFAULT_FEATURES} from '../src/features.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync} from 'node:crypto';
@@ -14,7 +15,8 @@ test('refreshment scheduler checks bounded queues and sends generic opt-in remin
  const old=globalThis.fetch,calls=[],sent=[];
  globalThis.fetch=async(input,opts={})=>{
    const url=String(input),method=opts.method||'GET';calls.push(url);
-   if(url.includes('identitytoolkit'))return resp({idToken:'fake',expiresIn:'3600'});
+   if(url.endsWith('/siteSettings/features'))return resp({fields:Object.fromEntries(Object.keys(DEFAULT_FEATURES).map(k=>[k,{booleanValue:true}]))});
+  if(url.includes('identitytoolkit'))return resp({idToken:'fake',expiresIn:'3600'});
    if(url.includes('oauth2.googleapis.com'))return resp({access_token:'fake',expires_in:3600});
    if(url.includes(':runQuery')){
     const q=JSON.parse(opts.body).structuredQuery,c=q.from[0].collectionId;

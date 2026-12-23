@@ -1,3 +1,4 @@
+import {DEFAULT_FEATURES} from '../src/features.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync} from 'node:crypto';
@@ -12,6 +13,7 @@ test('odd-minute worker strips expired ad content and sends status only to opted
  const old=globalThis.fetch,calls=[],sent=[];
  globalThis.fetch=async(input,opts={})=>{
   const url=String(input),method=opts.method||'GET';calls.push(url);
+  if(url.endsWith('/siteSettings/features'))return resp({fields:Object.fromEntries(Object.keys(DEFAULT_FEATURES).map(k=>[k,{booleanValue:true}]))});
   if(url.includes('identitytoolkit'))return resp({idToken:'fake',expiresIn:'3600'});
   if(url.includes('oauth2.googleapis.com'))return resp({access_token:'fake',expires_in:3600});
   if(url.includes(':runQuery')){

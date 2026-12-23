@@ -5,7 +5,7 @@
   "start_url": "/?page=dashboard",
   "display": "standalone",
   "background_color": "#f5f1e8",
-  "theme_color": "#573b31",
+  "theme_color": "#743b30",
   "icons": [
     {
       "src": "/icons/icon-192.png",

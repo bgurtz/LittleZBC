@@ -50,13 +50,15 @@ export function AnnouncementPhotos({ photos, title, onView }) {
   const pictures=safePhotos(photos);
   if(!pictures.length)return null;
   return <div className={'announcement-photos'+(pictures.length===1?' one-photo':'')}>
-    {pictures.map((photo,index)=><button
-      type="button" key={index} className="photo-open"
-      onClick={()=>onView(pictures,index,title)}
-      aria-label={`View full photo ${index+1}: ${photo.alt || title}`}>
+    {pictures.map((photo,index)=><figure key={index} className="announcement-photo">
+      <button type="button" className="photo-open"
+        onClick={()=>onView(pictures,index,title)}
+        aria-label={`View full photo ${index+1}: ${photo.alt || title}`}>
         <span className="photo-preview-frame"><img src={photo.src} alt={photo.alt || title} loading="lazy" decoding="async"/></span>
         <span className="photo-preview-action"><Maximize2 size={15} aria-hidden="true"/> View full photo</span>
-    </button>)}
+      </button>
+      {photo.alt.trim() && <figcaption className="announcement-photo-caption">{photo.alt}</figcaption>}
+    </figure>)}
   </div>;
 }
 
@@ -144,7 +146,7 @@ export function AnnouncementEditor({ announcements, onSave, onDelete, pushReady=
     if(!draft.expirationDate||draft.expirationDate<churchToday()){setError('Choose an expiration date today or later.');return;}
     if(!title || !body){setError('Enter both an announcement title and details.');return;}
     const photos=draft.photos.map(p=>({...p,alt:p.alt.trim()}));
-    if(photos.some(p=>!p.alt)){setError('Please describe each photo for visitors using screen readers.');return;}
+    if(photos.some(p=>!p.alt)){setError('Please describe each photo. The description will be its visible caption and accessible text.');return;}
     if(photos.length>2 || photos.some(p=>!isAnnouncementPhoto(p))){setError('One of your photos is invalid. Remove it and try again.');return;}
     const notify=pushReady&&new FormData(e.currentTarget).has('notifyMembers');
     setBusy(true);
@@ -171,11 +173,11 @@ export function AnnouncementEditor({ announcements, onSave, onDelete, pushReady=
       <label>Expiration date (visible through this day, Central time)<input required type="date" min={churchToday()} value={draft.expirationDate} onChange={e=>setField('expirationDate',e.target.value)}/></label>
       <div className="photo-upload">
         <p className="photo-upload-title">Photos (optional) · {draft.photos.length}/2</p>
-        <p className="muted">JPG, PNG or WebP. Pictures are compressed before publishing. Only use images the church has permission to share publicly.</p>
+        <p className="muted">JPG, PNG or WebP. Pictures are compressed before publishing. The description appears below the photo and helps visitors using screen readers. Only use images the church has permission to share publicly.</p>
         {draft.photos.length<2 && <label className="file-upload"><ImagePlus size={20}/><span>{processing?'Preparing pictures…':'Choose pictures'}</span><input type="file" accept="image/jpeg,image/png,image/webp" multiple disabled={busy||processing} onChange={addPhotos}/></label>}
         <div className="photo-drafts">{draft.photos.map((p,i)=><div className="photo-draft" key={i}>
           <img src={p.src} alt="Selected photo preview"/>
-          <label>Describe photo {i+1}<input value={p.alt} maxLength={160} onChange={e=>setDraft(d=>({...d,photos:d.photos.map((photo,j)=>i===j?{...photo,alt:e.target.value}:photo)}))} placeholder="Short description" required disabled={busy||processing}/></label>
+          <label>Describe photo {i+1}<input value={p.alt} maxLength={160} onChange={e=>setDraft(d=>({...d,photos:d.photos.map((photo,j)=>i===j?{...photo,alt:e.target.value}:photo)}))} placeholder="Caption shown below the photo" required disabled={busy||processing}/></label>
           <button className="btn danger-btn btn-small" type="button" disabled={busy||processing||videoProcessing} onClick={()=>setDraft(d=>({...d,photos:d.photos.filter((_,j)=>i!==j)}))}><Trash2 size={14}/> Remove photo</button>
         </div>)}</div>
       </div>

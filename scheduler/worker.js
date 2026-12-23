@@ -1,3 +1,4 @@
+import {decodeFeatureDocument,effectiveFeatures,notificationEnabled} from '../src/features.js';
 // Cloudflare Worker Cron Trigger. Server-only code, never bundled into the web app.
 // Firestore uses a restricted Firebase Auth account (role=scheduler); FCM uses
 // the messaging-only service account. Neither grants access to confidential care.
@@ -34,6 +35,7 @@ export async function processScheduled(env,now=Date.now()){
  const base='https://firestore.googleapis.com/v1/projects/'+c.project_id+'/databases/(default)/documents';
  const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
  const get=async(path)=>{const r=await fetch(base+'/'+path,{headers});if(r.status===404)return null;if(!r.ok)throw new Error('Scheduler read denied.');return r.json();};
+ const features=effectiveFeatures(decodeFeatureDocument(await get('siteSettings/features')));
  async function queryRows(collectionId,filter,count){
   const r=await fetch(base+':runQuery',{method:'POST',headers,body:JSON.stringify({structuredQuery:{from:[{collectionId}],where:filter,limit:count}})});
   if(!r.ok)throw new Error('Scheduler query denied.');
@@ -52,7 +54,7 @@ export async function processScheduled(env,now=Date.now()){
  }
  let access=null,accepted=0,failed=0,processed=0;
  async function notify(uid,kind,override){
-  if(!validId(uid))return;
+  if(!validId(uid)||!notificationEnabled(kind,features))return;
   // The eligibility path has no documents. The rule authorizes a get only
   // for an approved recipient. Missing=404 lets us check approval without
   // granting the scheduler access to users' private profile fields.
@@ -69,6 +71,7 @@ export async function processScheduled(env,now=Date.now()){
  // Every sixth minute has a dedicated low-cost supplies queue, keeping the
  // prior odd-minute admin broadcast safely below the Worker subrequest limit.
  if(Math.floor(now/60000)%6===5){
+  if(!features.notifications||!features.refreshments)return {processed,accepted,failed};
   try{
    const pledges=await queryRows('refreshmentPledges',due('nextReminderAt',now),2);
    for(const p of pledges){
@@ -97,7 +100,7 @@ export async function processScheduled(env,now=Date.now()){
  // Alternate work queues so even a cold-start invocation remains below the
  // 50 external subrequest cap. Odd-minute ticks: one cleanup + one admin job.
  if(Math.floor(now/60000)%2===1){
-  try{
+  if(features.help)try{
    const expired=await queryRows('helpListings',due('expiresAt',now),1);
    for(const row of expired){
     const expires=row.fields?.expiresAt?.timestampValue;
@@ -109,7 +112,7 @@ export async function processScheduled(env,now=Date.now()){
     if(result.ok)processed++;else failed++;
    }
   }catch{failed++;}
-  try{
+  if(notificationEnabled('volunteerAdmin',features))try{
    const rows=await queryRows('volunteerAdminNotifications',due('dueAt',now),1);
    for(const row of rows){
     const status=str(row,'status'),uid=str(row,'uid'),sid=str(row,'shiftId');
@@ -132,7 +135,7 @@ export async function processScheduled(env,now=Date.now()){
  }
  // Max 2 volunteer, 2 message, 1 community and 1 Helping Hands job/tick, up to 3 registered
  // devices/recipient. Bound external requests below 50 even on a cold start.
- const volunteers=await queryRows('volunteerSignups',due('nextReminderAt',now),2);
+ const volunteers=(notificationEnabled('volunteer',features)?await queryRows('volunteerSignups',due('nextReminderAt',now),2):[]);
  for(const row of volunteers){
   const uid=str(row,'uid'),sid=str(row,'shiftId'),previous=ts(row,'nextReminderAt');
   if(!validId(sid)||!validId(uid)||!Number.isFinite(previous))continue;
@@ -146,7 +149,7 @@ export async function processScheduled(env,now=Date.now()){
    if(decision.send)await notify(uid,'volunteer');
   }catch{failed++;}
  }
- const messages=await queryRows('messageNotifications',due('dueAt',now),2);
+ const messages=(notificationEnabled('message',features)?await queryRows('messageNotifications',due('dueAt',now),2):[]);
  for(const row of messages){
   try{
    const uid=str(row,'uid'),fid=str(row,'friendId'),from=str(row,'fromUid');
@@ -158,7 +161,7 @@ export async function processScheduled(env,now=Date.now()){
    if(allowed&&now-ts(row,'dueAt')<=3600000)await notify(uid,'message');
   }catch{failed++;}
  }
- const community=await queryRows('communityNotifications',due('dueAt',now),1);
+ const community=(notificationEnabled('community',features)?await queryRows('communityNotifications',due('dueAt',now),1):[]);
  for(const row of community){
   try{
    const uid=str(row,'uid'),actor=str(row,'actorUid'),kind=str(row,'kind');
@@ -170,7 +173,7 @@ export async function processScheduled(env,now=Date.now()){
    if(allowed)await notify(uid,'community');
   }catch{failed++;}
  }
- const help=await queryRows('helpNotifications',due('dueAt',now),1);
+ const help=(notificationEnabled('help',features)?await queryRows('helpNotifications',due('dueAt',now),1):[]);
  for(const row of help){
   try{const uid=str(row,'uid'),actor=str(row,'actorUid'),kind=str(row,'kind');
    const allowed=validId(uid)&&validId(actor)&&uid!==actor&&['response','decision','message'].includes(kind)&&now-ts(row,'dueAt')<=3600000;

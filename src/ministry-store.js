@@ -46,7 +46,7 @@ export async function closeNeed(need,status,user){
   tx.update(r,{status,reserved:0,nextCheckAt:null,updatedAt:fresh()});
  });
 }
-export async function changePledge(need,user,profile,quantity){
+export async function changePledge(need,user,profile,quantity,notifications=true){
  quantity=Number(quantity);
  const nref=ref('refreshmentNeeds',need.id),pref=ref('refreshmentPledges',need.id+'_'+user.uid);
  await runTransaction(db,async tx=>{
@@ -54,7 +54,7 @@ export async function changePledge(need,user,profile,quantity){
   const n=ns.data(),old=ps.exists()?ps.data().quantity:0;
   if(!isVolunteerNeed(n)||!needActive(n))throw Error('Signups for this request have closed.');
   const pledged=pledgeTotal(n,old,quantity);
-  const next=quantity>0&&n.reminders!==false?nextSupplyReminder(n.dueAt):null;
+  const next=notifications&&quantity>0&&n.reminders!==false?nextSupplyReminder(n.dueAt):null;
   tx.set(pref,{uid:user.uid,needId:need.id,classId:n.classId,quantity,name:profile.name||'Church member',nextReminderAt:next?Timestamp.fromMillis(next):null,updatedAt:fresh()});
   tx.update(nref,{pledged,updatedAt:fresh()});
  });

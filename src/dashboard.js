@@ -10,7 +10,7 @@ export function responsibilityLinks(p){
  if(!isApproved(p))return [];
  const has=k=>hasPermission(p,k),links=[];
  if(isFullAdmin(p)){
-  links.push(['Members & approvals','admin','members','users'],['Announcements','admin','announcements','megaphone'],['Calendar management','admin','calendar','calendar'],['Fellowship meals','fellowship','manage','snacks'],['Church Life management','life','manage','settings'],['Volunteer management','admin','volunteers','hand'],['Children’s ministry','children','classes','children'],['Church pantry','children','pantry','pantry'],['Refreshments','children','refreshments','snacks'],['Church administration','admin','','settings']);
+  links.push(['Members & approvals','admin','members','users'],['Announcements','admin','announcements','megaphone'],['Calendar management','admin','calendar','calendar'],['Fellowship meals','fellowship','manage','snacks'],['Church Life management','life','manage','settings'],['Volunteer management','admin','volunteers','hand'],['Children’s ministry','children','classes','children'],['Church pantry','children','pantry','pantry'],['Refreshments','children','refreshments','snacks'],['Feature management','admin','features','settings'],['Special events & hours','admin','specialHours','calendar'],['Church administration','admin','','settings']);
  }else{
   if(['memberView','memberEdit','memberApprove'].some(has))links.push(['Members & approvals','admin','members','users']);
   if(has('engagement'))links.push(['Church Life management','life','manage','settings']);

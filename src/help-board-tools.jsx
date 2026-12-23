@@ -1,3 +1,4 @@
+import {useFeatures} from './feature-tools';
 import {LISTING_DAYS,listingExpiry,listingStatus,listingActive,expiresAfter,timestampMs} from './lifecycle';
 import React,{useState,useEffect,useMemo,useRef} from 'react';
 import {HandHeart,Gift,Plus,Search,MessageCircle,Send,Check,ShieldCheck,Bell,ImagePlus,Trash2,ChevronDown} from 'lucide-react';
@@ -22,11 +23,12 @@ function queue(batch,r,id,actor,kind,activityId=id){
 }
 function ChildcareNotice(){return <div className="help-safety" role="note"><ShieldCheck size={20}/><div><b>Childcare safety</b><p>Adults only for arranging babysitting. Parents or guardians must independently vet caregivers, agree on supervision and emergency contacts, and follow church safeguarding policies. Church membership or approval is not a background check. Never post a child’s name, picture, school, address or schedule on the board.</p></div></div>;}
 function BoardForm({kind,user,profile,onDone,existing}){
+ const features=useFeatures();
  const [draft,setDraft]=useState(()=>existing?{...empty(existing.kind),...existing,photos:existing.photos||[]}:empty(kind)),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const field=(k,v)=>setDraft(d=>({...d,[k]:v}));
  async function photo(e){const file=e.target.files?.[0];e.target.value='';if(!file)return;setBusy(true);setError('');try{const p=await compressPhoto(file);field('photos',[{...p,alt:'Item offered for sharing'}]);}catch(e){setError(e.message);}finally{setBusy(false);}}
  async function submit(e){e.preventDefault();setBusy(true);setError('');try{
-  const payload=listingPayload(draft);if(payload.photos.length>1||payload.photos.some(p=>!isAnnouncementPhoto(p)))throw new Error('Choose a valid item picture.');
+  const payload=listingPayload(features.notifications?draft:{...draft,notifyRequested:false});if(payload.photos.length>1||payload.photos.some(p=>!isAnnouncementPhoto(p)))throw new Error('Choose a valid item picture.');
   if(existing){const {kind,...changes}=payload;await updateDoc(doc(db,'helpListings',existing.id),{...changes,updatedAt:serverTimestamp()});}
   else await addDoc(collection(db,'helpListings'),{...payload,expiryDays:Number(draft.expiryDays),expiresAt:Timestamp.fromMillis(expiresAfter(draft.expiryDays)),createdBy:user.uid,authorName:profile.name||'Church member',status:'open',createdAt:serverTimestamp(),updatedAt:serverTimestamp()});
   onDone();
@@ -40,7 +42,7 @@ function BoardForm({kind,user,profile,onDone,existing}){
   <label>General availability (optional)<input maxLength={120} value={draft.availability} onChange={e=>field('availability',e.target.value)} placeholder="Weekends, evenings, flexible…"/></label>
   {draft.category==='Babysitting'&&<><ChildcareNotice/><label className="calendar-checkbox"><input type="checkbox" required checked={draft.adultConfirmed} onChange={e=>field('adultConfirmed',e.target.checked)}/> I am an adult and understand that parents/guardians must independently screen caregivers and agree to arrangements.</label></>}
   {draft.kind==='give'&&<div className="photo-upload"><p className="muted">Optional item photo (do not include children, addresses or identifying documents).</p>{draft.photos.length?<div className="help-item-preview"><img src={draft.photos[0].src} alt={draft.photos[0].alt}/><button type="button" className="btn secondary-btn" onClick={()=>field('photos',[])}><Trash2 size={15}/> Remove photo</button></div>:<label className="file-upload"><ImagePlus size={19}/> Add item photo<input type="file" accept="image/jpeg,image/png,image/webp" disabled={busy} onChange={photo}/></label>}</div>}
-  <label className="calendar-checkbox"><input type="checkbox" checked={draft.notifyRequested} onChange={e=>field('notifyRequested',e.target.checked)}/> Ask an administrator to send a generic board alert to opted-in members</label>
+  {features.notifications&&<label className="calendar-checkbox"><input type="checkbox" checked={draft.notifyRequested} onChange={e=>field('notifyRequested',e.target.checked)}/> Ask an administrator to send a generic board alert to opted-in members</label>}
   <p className="muted">This is a free, volunteer-based board — not a marketplace, emergency service or vetted contractor/childcare service. Never include private contact information, children's details or payment requests in a listing.</p>
   {error&&<p className="field-error" role="alert">{error}</p>}
   <div className="editor-actions"><button className="btn btn-dark" disabled={busy}>{busy?'Saving…':existing?'Save changes':'Publish listing'}</button><button type="button" className="btn secondary-btn" onClick={onDone} disabled={busy}>Cancel</button></div>
@@ -48,12 +50,13 @@ function BoardForm({kind,user,profile,onDone,existing}){
 }
 
 function ResponseThread({listing,response,user,profile}){
+ const features=useFeatures();
  const {rows,error:loadError,loading}=useBoardRows(()=>query(collection(db,'helpResponses',response.id,'messages'),orderBy('createdAt','desc'),limit(40)),[response.id]);
  const [body,setBody]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState('');
  async function send(e){e.preventDefault();if(!body.trim())return;setBusy(true);setError('');try{
   const ref=doc(collection(db,'helpResponses',response.id,'messages')),batch=writeBatch(db);
   batch.set(ref,{fromUid:user.uid,body:body.trim(),createdAt:serverTimestamp()});
-  queue(batch,response,response.id,user.uid,'message',ref.id);await batch.commit();setBody('');
+  if(features.notifications)queue(batch,response,response.id,user.uid,'message',ref.id);await batch.commit();setBody('');
  }catch(e){setError(e.message);}finally{setBusy(false);}}
  return <div className="help-thread"><h4><MessageCircle size={17}/> Private coordination</h4><p className="muted">Only you and the other participant can read these messages through the app. The church does not verify arrangements or caregiver qualifications. Latest 40 messages shown.</p>
   {loadError&&<p className="field-error">{loadError}</p>}{loading?<p className="muted">Loading…</p>:<div className="help-messages">{[...rows].reverse().map(m=><div className={'help-message'+(m.fromUid===user.uid?' own':'')} key={m.id}><b>{m.fromUid===user.uid?'You':'Other participant'}</b><p>{m.body}</p><small>{dateText(m.createdAt)}</small></div>)}</div>}
@@ -62,12 +65,13 @@ function ResponseThread({listing,response,user,profile}){
  </div>;
 }
 function ResponseRow({listing,r,user,profile}){
+ const features=useFeatures();
  const [thread,setThread]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const own=listing.createdBy===user.uid;
  async function transition(status){
   if(!canTransitionResponse(r,user.uid,status,listing.status))return;
   if(status==='withdrawn'&&!window.confirm('Withdraw your response? Private coordination will close.'))return;
-  setBusy(true);setError('');try{const batch=writeBatch(db);batch.update(doc(db,'helpResponses',r.id),{status,updatedAt:serverTimestamp()});queue(batch,r,r.id,user.uid,'decision');await batch.commit();}catch(e){setError(e.message);}finally{setBusy(false);}
+  setBusy(true);setError('');try{const batch=writeBatch(db);batch.update(doc(db,'helpResponses',r.id),{status,updatedAt:serverTimestamp()});if(features.notifications)queue(batch,r,r.id,user.uid,'decision');await batch.commit();}catch(e){setError(e.message);}finally{setBusy(false);}
  }
  return <div className="help-response"><div className="help-response-heading"><b>{own?r.respondentName:'Your response'}</b><span className={'help-status '+r.status}>{RESPONSE_STATUS[r.status]||r.status}</span></div>
   {r.note&&<p>{r.note}</p>}{listing.category==='Babysitting'&&r.adultConfirmed&&<small className="muted">Respondent self-confirmed adult status; qualifications are not verified.</small>}
@@ -76,8 +80,9 @@ function ResponseRow({listing,r,user,profile}){
   {error&&<p className="field-error">{error}</p>}
  </div>;
 }
-function ListingCard({listing,user,profile,responses}){
- const [expanded,setExpanded]=useState(false),[edit,setEdit]=useState(false),[note,setNote]=useState(''),[adult,setAdult]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('');
+function ListingCard({listing,user,profile,responses,initialOpen=false}){
+ const features=useFeatures();
+ const [expanded,setExpanded]=useState(initialOpen),[edit,setEdit]=useState(false),[note,setNote]=useState(''),[adult,setAdult]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const own=listing.createdBy===user.uid,related=responses.filter(r=>r.listingId===listing.id),mine=related.find(r=>r.respondentUid===user.uid);
  const respondLabel={request:'I can help',offer:'Request this help',give:'Interested in this item',wanted:'I have this item'}[listing.kind];
  async function respond(e){e.preventDefault();setBusy(true);setError('');try{
@@ -86,10 +91,10 @@ function ListingCard({listing,user,profile,responses}){
    const id=responseId(listing.id,user.uid),ref=doc(db,'helpResponses',id),batch=writeBatch(db);
    const r={listingId:listing.id,ownerUid:listing.createdBy,respondentUid:user.uid,respondentName:profile.name||'Church member',note:note.trim(),adultConfirmed:listing.category==='Babysitting',status:'pending',createdAt:serverTimestamp(),updatedAt:serverTimestamp()};
    if(mine?.status==='withdrawn')batch.update(ref,{status:'pending',note:r.note,adultConfirmed:r.adultConfirmed,updatedAt:serverTimestamp()});else batch.set(ref,r);
-   queue(batch,r,id,user.uid,'response');await batch.commit();setNote('');setAdult(false);
+   if(features.notifications)queue(batch,r,id,user.uid,'response');await batch.commit();setNote('');setAdult(false);
  }catch(e){setError(e.message||'Could not send your response.');}finally{setBusy(false);}}
  async function close(status){if(!window.confirm(status==='fulfilled'?'Mark this listing fulfilled and move it out of the active board?':'Cancel this listing and remove it from the active board?'))return;setBusy(true);setError('');try{await updateDoc(doc(db,'helpListings',listing.id),{status,updatedAt:serverTimestamp()});}catch(e){setError(e.message);}finally{setBusy(false);}}
- return <article className={'help-listing '+(listing.status!=='open'?' archived':'')}>
+ return <article id={'help-'+listing.id} className={'help-listing '+(listing.status!=='open'?' archived':'')}>
   <div className="help-listing-top"><span className={'help-type '+listing.kind}>{BOARD_TYPES[listing.kind]}</span><span className="help-status">{BOARD_STATUS[listing.status]}</span></div>
   <h3>{listing.title}</h3><p className="help-description">{listing.description}</p>
   <div className="help-meta"><span>{listing.category}</span>{listing.availability&&<span>{listing.availability}</span>}<span>Posted by {listing.authorName||'Church member'}</span><span>{dateText(listing.createdAt)}</span>{Number.isFinite(listingExpiry(listing))&&listing.status==='open'&&<span>Expires {dateText(new Date(listingExpiry(listing)))}</span>}</div>
@@ -113,7 +118,7 @@ function ListingCard({listing,user,profile,responses}){
  </article>;
 }
 
-export function HelpBoard({user,profile,now=Date.now()}){
+export function HelpBoard({user,profile,now=Date.now(),initialItem=''}){
  const [tab,setTab]=useState('help'),[kind,setKind]=useState(null),[search,setSearch]=useState(''),[category,setCategory]=useState('all'),[activity,setActivity]=useState('all');
  const [history,setHistory]=useState([]),[status,setStatus]=useState('');
  const base=useBoardRows(()=>query(collection(db,'helpListings'),where('status','==','open'),limit(120)),[user.uid]);
@@ -126,6 +131,7 @@ export function HelpBoard({user,profile,now=Date.now()}){
  useEffect(()=>{let alive=true;if(tab!=='mine'){setHistory([]);return;}Promise.all(missing.map(async id=>{try{const s=await getDoc(doc(db,'helpListings',id));return s.exists()?{...s.data(),id}:null;}catch{return null;}})).then(rows=>{if(alive)setHistory(rows.filter(Boolean));});return()=>{alive=false;};},[tab,missingKey]);
  const all=order([...new Map([...history,...base.rows,...own.rows].map(r=>[r.id,r])).values()]).map(l=>listingStatus(l,now)==='expired'?{...l,status:'expired',title:'Expired advertisement',description:'',photos:[],availability:''}:l);
  const visible=all.filter(l=>(tab==='mine'?(own.rows.some(r=>r.id===l.id)||responses.some(r=>r.listingId===l.id))&&(activity==='all'||(activity==='open'?l.status==='open':l.status!=='open')):l.status==='open'&&isShare(l.kind)===(tab==='share'))&&(category==='all'||l.category===category)&&[l.title,l.description,l.authorName,l.category].join(' ').toLowerCase().includes(search.toLowerCase()));
+ useEffect(()=>{if(initialItem&&visible.length)document.getElementById('help-'+initialItem)?.scrollIntoView({block:'start'});},[initialItem,visible.length]);
  const loading=base.loading||own.loading||incoming.loading||outgoing.loading;
  const errors=[['Active listings',base.error],['My listings',own.error],['Incoming responses',incoming.error],['My responses',outgoing.error]].filter(([,e])=>e).map(([source,e])=>source+': '+e);
  function choose(next){setTab(next);setKind(null);setCategory('all');setSearch('');setStatus('');}
@@ -137,7 +143,7 @@ export function HelpBoard({user,profile,now=Date.now()}){
   {tab==='mine'&&outgoing.rows.some(r=>!all.some(l=>l.id===r.listingId))&&<p className="muted">Some older or moderated listings are no longer available.</p>}
   {errors.length>0&&<p role="alert" className="field-error">Unable to load some board information: {errors[0]}</p>}
   {status&&<p role="status">{status}</p>}
-  {loading&&!visible.length?<div className="empty-state">Loading board…</div>:visible.length?<div className="help-list">{visible.map(l=><ListingCard key={l.id} listing={l} user={user} profile={profile} responses={responses}/>)}</div>:<div className="empty-state"><HandHeart/><b>{tab==='mine'?'No matching activity yet':'No matching listings yet'}</b><span>{tab==='mine'?'Your requests, offers and responses will appear here.':'Be the first to share or ask for help.'}</span></div>}
+  {loading&&!visible.length?<div className="empty-state">Loading board…</div>:visible.length?<div className="help-list">{visible.map(l=><ListingCard key={l.id} listing={l} user={user} profile={profile} responses={responses} initialOpen={l.id===initialItem}/>)}</div>:<div className="empty-state"><HandHeart/><b>{tab==='mine'?'No matching activity yet':'No matching listings yet'}</b><span>{tab==='mine'?'Your requests, offers and responses will appear here.':'Be the first to share or ask for help.'}</span></div>}
  </div>;
 }
 

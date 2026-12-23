@@ -8,7 +8,7 @@ export function VideoLinks({text,link}){
  return links.length?<div className="video-links">{links.map(v=><VideoLinkCard key={v.href} item={v}/>)}</div>:null;
 }
 function VideoLinkCard({item}){const [playing,setPlaying]=useState(false);return <div className="video-link-card">{playing&&item.embed?<iframe title="YouTube video" src={item.embed} allow="encrypted-media; picture-in-picture; fullscreen" allowFullScreen referrerPolicy="strict-origin-when-cross-origin"/>:<button type="button" className="video-play" onClick={()=>item.embed?setPlaying(true):window.open(item.href,'_blank','noopener,noreferrer')}><Play size={23}/><span>Watch on {item.provider}</span></button>}<a href={item.href} target="_blank" rel="noopener noreferrer"><ExternalLink size={15}/> Open video link</a></div>;}
-export function PublishedVideo({kind,id,videoKey,link,text}){return <><VideoLinks text={text} link={link}/>{videoKeyValid(videoKey)&&videoKey.startsWith(kind+'/'+id+'/')&&<video className="published-video" controls playsInline preload="none" src={'/api/video?key='+encodeURIComponent(videoKey)} aria-label="Church video">Your device cannot play this video.</video>}</>;}
+export function PublishedVideo({link,text}){return <VideoLinks text={text} link={link}/>;}
 export async function compressVideo(file,onProgress=()=>{},signal){
  if(!file?.type?.startsWith('video/')||file.size>300*1024*1024)throw Error('Choose a video under 300 MB before compression.');
  if(!globalThis.MediaRecorder||!HTMLCanvasElement.prototype.captureStream||!globalThis.AudioContext)throw Error('This browser cannot compress video. Share a video link instead.');

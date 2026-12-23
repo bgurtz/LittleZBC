@@ -1,10 +1,13 @@
+import {DEFAULT_FEATURES} from '../src/features.js';
 import {readFileSync} from 'node:fs';
+import {triviaRound,nextRound,planCadence,emptyTriviaCounts} from '../src/trivia.js';
 import { initializeTestEnvironment, assertSucceeds, assertFails } from '@firebase/rules-unit-testing';
 import {doc,getDoc,getDocs,collection,query,where,setDoc,updateDoc,serverTimestamp,deleteDoc,Timestamp,writeBatch} from 'firebase/firestore';
 const env=await initializeTestEnvironment({projectId:'demo-littlezbc',firestore:{host:'127.0.0.1',port:8088,rules:readFileSync('firestore.rules','utf8')}});
 const data=(role,status,name)=>({name,email:name+'@example.test',role,status,phone:''});
 await env.withSecurityRulesDisabled(async c=>{
  const db=c.firestore();
+ await setDoc(doc(db,'siteSettings','features'),Object.fromEntries(Object.keys(DEFAULT_FEATURES).map(k=>[k,true])));
  await Promise.all(['owner','admin','member','pending','otheradmin'].map(id=>setDoc(doc(db,'users',id),data(id==='owner'?'owner':['admin','otheradmin'].includes(id)?'admin':'member',id==='pending'?'pending':'approved',id))));
 });
 const ctx=id=>env.authenticatedContext(id,{email:id+'@example.test'}).firestore();
@@ -422,5 +425,59 @@ try {
  await assertFails(getDoc(doc(lifeAdmin,'prayerRequests','life-regular','prayers','guardian')));
  await assertSucceeds(updateDoc(doc(lifeUser,'prayerRequests','life-regular'),{status:'answered'}));
 
+
+ // v2.4.1 round clock, single ballot, immutable aggregated results.
+ const triviaNow=Date.now(),round=triviaRound(null,triviaNow),empty=emptyTriviaCounts();
+ await assertFails(getDoc(doc(guest,'triviaSettings','main')));
+ await assertFails(setDoc(doc(lifeUser,'triviaSettings','main'),{...planCadence(null,triviaNow,'twice'),updatedAt:serverTimestamp()}));
+ const submitTrivia=(actor,uid,choice,counts,key=round.questionKey,r=round)=>{
+  const batch=writeBatch(actor),parent=doc(actor,'triviaRounds',r.id),answer=doc(actor,'triviaRounds',r.id,'answers',uid);
+  batch.set(parent,{startMs:r.startMs,endMs:r.endMs,questionKey:key,counts,updatedAt:serverTimestamp()});
+  batch.set(answer,{choice,createdAt:serverTimestamp()});return batch.commit();
+ };
+ await assertFails(setDoc(doc(lifeUser,'triviaRounds',round.id),{startMs:round.startMs,endMs:round.endMs,questionKey:round.questionKey,counts:{...empty,a:1},updatedAt:serverTimestamp()}));
+ await assertFails(submitTrivia(lifeUser,'outsider','a',{...empty,a:2}));
+ await assertFails(submitTrivia(lifeUser,'outsider','a',{...empty,a:1},'bank:9999'));
+ await assertFails(submitTrivia(lifeUser,'guardian','a',{...empty,a:1}));
+ await assertSucceeds(submitTrivia(lifeUser,'outsider','a',{...empty,a:1}));
+ await assertFails(submitTrivia(lifeUser,'outsider','b',{...empty,a:1,b:1}));
+ await assertSucceeds(submitTrivia(lifeOther,'guardian','b',{...empty,a:1,b:1}));
+ await assertSucceeds(getDoc(doc(lifeUser,'triviaRounds',round.id,'answers','outsider')));
+ await assertFails(getDoc(doc(lifeAdmin,'triviaRounds',round.id,'answers','outsider')));
+ await assertFails(getDocs(collection(lifeAdmin,'triviaRounds',round.id,'answers')));
+ await assertFails(updateDoc(doc(lifeAdmin,'triviaRounds',round.id),{counts:{...empty,a:99},updatedAt:serverTimestamp()}));
+ const custom={question:'Sample question?',options:['A','B','C','D'],correct:1,reference:'John 3:16'};
+ const override=(r,uid='admin')=>({...custom,startMs:r.startMs,endMs:r.endMs,revision:'12345678-1234-1234-1234-123456789abc',createdBy:uid,updatedAt:serverTimestamp()});
+ await assertFails(setDoc(doc(lifeAdmin,'triviaOverrides',round.id),override(round)));
+ const oldRound=triviaRound(null,round.startMs-1);
+ await assertFails(submitTrivia(lifeUser,'outsider','a',{...empty,a:1},oldRound.questionKey,oldRound));
+ const planned=planCadence(null,Date.now(),'twice');
+ await assertSucceeds(setDoc(doc(lifeAdmin,'triviaSettings','main'),{...planned,updatedAt:serverTimestamp()}));
+ const nextTrivia=nextRound(planned,Date.now());
+ await assertFails(setDoc(doc(lifeUser,'triviaOverrides',nextTrivia.id),override(nextTrivia,'outsider')));
+ await assertSucceeds(setDoc(doc(lifeAdmin,'triviaOverrides',nextTrivia.id),override(nextTrivia)));
+ await assertFails(submitTrivia(lifeUser,'outsider','a',{...empty,a:1},nextTrivia.questionKey,nextTrivia));
+ await assertSucceeds(setDoc(doc(lifeAdmin,'triviaQuestions','newCustom'),{...custom,active:true,createdAt:serverTimestamp()}));
+ await assertSucceeds(updateDoc(doc(lifeAdmin,'triviaQuestions','newCustom'),{question:'Edited custom question?'}));
+ await assertFails(updateDoc(doc(lifeUser,'triviaQuestions','newCustom'),{correct:0}));
+
+ // Modular settings: administrators only, complete boolean map, private data
+ // remains protected when toggled off and returns only with original permissions.
+ const allFeatures=Object.fromEntries(Object.keys(DEFAULT_FEATURES).map(k=>[k,true]));
+ const flagDoc=doc(ctx('admin'),'siteSettings','features'),memberFlags=doc(ctx('member'),'siteSettings','features');
+ await assertFails(setDoc(memberFlags,{...allFeatures,community:false}));
+ await assertFails(setDoc(flagDoc,{...allFeatures,unexpected:true}));
+ await assertFails(setDoc(flagDoc,{...allFeatures,community:'off'}));
+ await assertSucceeds(setDoc(flagDoc,{...allFeatures,community:false,messaging:false,calendar:false,pantry:false}));
+ await assertFails(getDocs(collection(ctx('admin'),'posts')));
+ await assertFails(getDocs(collection(ctx('admin'),'events')));
+ await assertFails(getDocs(collection(ctx('admin'),'fellowshipMeals')));
+ await assertFails(getDocs(collection(ctx('admin'),'refreshmentNeeds')));
+ await assertFails(getDocs(collection(ctx('admin'),'pantryItems')));
+ await assertSucceeds(getDoc(doc(ctx('admin'),'users','admin')));
+ await assertSucceeds(getDoc(doc(ctx('admin'),'socialProfiles','admin')));
+ await assertSucceeds(setDoc(flagDoc,allFeatures));
+ await assertSucceeds(getDocs(collection(ctx('admin'),'events')));
+ await assertSucceeds(getDocs(collection(ctx('admin'),'fellowshipMeals')));
  console.log('Profile, RSVP, prayer, community, device registry, volunteer, help board, enrollment, pantry, refreshment, dashboard and fellowship rule assertions passed.');
 } finally {await env.cleanup();}

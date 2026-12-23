@@ -1,3 +1,4 @@
+import {DEFAULT_FEATURES} from '../src/features.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync} from 'node:crypto';
@@ -14,6 +15,7 @@ test('scheduler: bounded batch, authorized community recipients only, generic al
  const old=globalThis.fetch;
  globalThis.fetch=async(input,opts={})=>{
   const url=String(input),method=opts.method||'GET';calls.push({url,method});
+  if(url.endsWith('/siteSettings/features'))return resp({fields:Object.fromEntries(Object.keys(DEFAULT_FEATURES).map(k=>[k,{booleanValue:true}]))});
   if(url.includes('identitytoolkit'))return resp({idToken:'mock-id',expiresIn:'3600'});
   if(url.includes('oauth2.googleapis.com'))return resp({access_token:'mock-fcm-access',expires_in:3600});
   if(url.includes(':runQuery')){

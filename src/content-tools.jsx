@@ -1,7 +1,7 @@
 import React from 'react';
 import {Pencil,ChevronDown} from 'lucide-react';
 export const DEFAULT_CONTENT={
-  heroEyebrow:'A PLACE TO BELONG',heroHeading:'Faith grows',heroAccent:'together.',heroText:"There's a place for you at Zephyr Baptist Church. Come worship, connect, and grow with us.",
+  heroEyebrow:'A CHURCH IN ZEPHYR, TEXAS',heroHeading:'Zephyr',heroAccent:'Baptist Church',heroText:"You’re welcome here.",
   welcomeHeading:'A church family for every season.',welcomeText:"Whether you're exploring faith, returning to church, or looking for a community to call home, we're glad you're here. We believe church is more than a Sunday gathering—it's people walking through life together.",
   card1Title:'Worship with us',card1Text:'Join us in person as we worship, learn from Scripture, and encourage one another.',card1Button:'Service information',
   card2Title:'Life together',card2Text:'Find upcoming gatherings, church activities, and opportunities to serve.',card2Button:'Explore events',
@@ -9,7 +9,7 @@ export const DEFAULT_CONTENT={
   aboutHeading:'A community centered on Christ',aboutText:"We're grateful you're taking a moment to learn about Zephyr Baptist Church.",
   quote:'“Let all that you do be done in love.”',quoteReference:'1 Corinthians 16:14',
   inviteHeading:"You're invited.",inviteText:'Zephyr Baptist Church is a local church family in Zephyr, Texas. Our desire is to worship God, grow in the truth of Scripture, care for one another, and serve our neighbors with compassion.',inviteText2:"Whether you're visiting for the first time or looking for a church home, we'd love to welcome you.",
-  eventHeading:'Coming up at church',eventText:"There's always a reason to gather.",joinHeading:'Come as you are.',joinAccent:'Grow with us.',
+  eventHeading:'Upcoming events',eventText:"There's always a reason to gather.",joinHeading:'A place to gather',joinAccent:'in Zephyr.',
   givingHeading:'Giving is an act of worship',givingText:'Thank you for supporting the ministry and mission of Zephyr Baptist Church.',givingIntro:'Every gift helps our church serve people, care for families, and share the hope of Christ. Thank you for giving as you feel led.'
 };
 const GROUPS=[

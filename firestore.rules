@@ -1,6 +1,26 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // Public, non-sensitive module settings. No member can enable a module.
+    // Absent settings use the small-church defaults.
+    function featureDefault(key) { return key in ['announcements','calendar','giving','scripture','prayer','children','volunteer','fellowship','refreshments','celebrations','notifications']; }
+    function rawFeature(key) {
+      let p = /databases/$(database)/documents/siteSettings/features;
+      return exists(p) ? get(p).data.get(key,featureDefault(key)) == true : featureDefault(key);
+    }
+    function featureOn(key) {
+      return rawFeature(key)
+        && (key != 'fellowship' || (rawFeature('calendar') && rawFeature('volunteer')))
+        && (key != 'refreshments' || (rawFeature('children') && rawFeature('volunteer') && rawFeature('calendar')))
+        && (key != 'pantry' || rawFeature('children'));
+    }
+    function validFeatures(d) {
+      return d.keys().hasAll(['announcements','calendar','giving','scripture','prayer','children','volunteer','fellowship','refreshments','celebrations','notifications','community','messaging','help','testimonies','pantry','polls','trivia'])
+        && d.keys().hasOnly(['announcements','calendar','giving','scripture','prayer','children','volunteer','fellowship','refreshments','celebrations','notifications','community','messaging','help','testimonies','pantry','polls','trivia'])
+        && d.values().hasOnly([true,false]);
+    }
+
     function signedIn() { return request.auth != null; }
     function userDoc() { return get(/databases/$(database)/documents/users/$(request.auth.uid)); }
     function approved() { return signedIn() && userDoc().data.status == 'approved' && userDoc().data.role in ['member','admin','owner']; }
@@ -112,15 +132,15 @@ service cloud.firestore {
       }
       allow get: if signedIn() && (resource.data.uid == request.auth.uid || admin());
       allow list: if admin() || scheduler();
-      allow create: if approved() && validDevice();
-      allow update: if approved() && resource.data.uid == request.auth.uid && validDevice();
+      allow create: if featureOn('notifications') && (approved() && validDevice());
+      allow update: if featureOn('notifications') && (approved() && resource.data.uid == request.auth.uid && validDevice());
       allow delete: if signedIn() && (resource.data.uid == request.auth.uid
         || (admin() && get(/databases/$(database)/documents/users/$(resource.data.uid)).data.status in ['deleting','deleted']));
     }
 
     match /events/{id} {
-      allow read: if true;
-      allow create, update, delete: if permitted('calendar');
+      allow read: if featureOn('calendar') && (true);
+      allow create, update, delete: if featureOn('calendar') && (permitted('calendar'));
 
       // Attendee responses are NEVER stored on the publicly readable event.
       match /occurrences/{date}/rsvps/{uid} {
@@ -148,17 +168,17 @@ service cloud.firestore {
               || (d.status in ['going','maybe'] && d.partySize >= 1 && d.partySize <= 20))
             && d.updatedAt == request.time;
         }
-        allow get: if approved() && (request.auth.uid == uid || permitted('calendar'));
-        allow list: if permitted('calendar');
-        allow create, update: if approved() && request.auth.uid == uid
+        allow get: if featureOn('calendar') && (approved() && (request.auth.uid == uid || permitted('calendar')));
+        allow list: if featureOn('calendar') && (permitted('calendar'));
+        allow create, update: if featureOn('calendar') && (approved() && request.auth.uid == uid
           && date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
-          && openRsvp() && validRsvp();
-        allow delete: if approved() && request.auth.uid == uid;
+          && openRsvp() && validRsvp());
+        allow delete: if featureOn('calendar') && (approved() && request.auth.uid == uid);
       }
     }
     match /announcements/{id} {
-      allow read: if true;
-      allow create, update, delete: if permitted('announcements');
+      allow read: if featureOn('announcements') && (true);
+      allow create, update, delete: if featureOn('announcements') && (permitted('announcements'));
     }
     match /posts/{id} {
       function validPhoto(p) {
@@ -177,18 +197,18 @@ service cloud.firestore {
       function activePost() {
         return exists(/databases/$(database)/documents/posts/$(id));
       }
-      allow read: if approved();
-      allow create: if approved()
+      allow read: if featureOn('community') && (approved());
+      allow create: if featureOn('community') && (approved()
         && request.resource.data.keys().hasAll(['body','photos','createdBy','authorName','createdAt'])
         && request.resource.data.keys().hasOnly(['body','photos','createdBy','authorName','createdAt','wallUid'])
         && (request.resource.data.get('wallUid',request.auth.uid) == request.auth.uid || (request.resource.data.wallUid is string && exists(/databases/$(database)/documents/socialProfiles/$(request.resource.data.wallUid))))
         && request.resource.data.createdBy == request.auth.uid
         && request.resource.data.authorName == userDoc().data.name
-        && request.resource.data.createdAt == request.time && validPost(request.resource.data);
-      allow update: if approved() && resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time && validPost(request.resource.data));
+      allow update: if featureOn('community') && (approved() && resource.data.createdBy == request.auth.uid
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['body','photos','updatedAt'])
-        && request.resource.data.updatedAt == request.time && validPost(request.resource.data);
-      allow delete: if permitted('communityModerate') || (approved() && (resource.data.createdBy == request.auth.uid || resource.data.get('wallUid','') == request.auth.uid));
+        && request.resource.data.updatedAt == request.time && validPost(request.resource.data));
+      allow delete: if featureOn('community') && (permitted('communityModerate') || (approved() && (resource.data.createdBy == request.auth.uid || resource.data.get('wallUid','') == request.auth.uid)));
 
       match /reactions/{uid} {
         function validReaction() {
@@ -198,24 +218,24 @@ service cloud.firestore {
             && request.resource.data.kind in ['like','love','praying']
             && request.resource.data.updatedAt == request.time;
         }
-        allow read: if approved() && activePost();
-        allow create, update: if approved() && activePost() && request.auth.uid == uid && validReaction();
-        allow delete: if approved() && activePost() && request.auth.uid == uid;
+        allow read: if featureOn('community') && (approved() && activePost());
+        allow create, update: if featureOn('community') && (approved() && activePost() && request.auth.uid == uid && validReaction());
+        allow delete: if featureOn('community') && (approved() && activePost() && request.auth.uid == uid);
       }
       match /comments/{commentId} {
         function validComment() {
           return request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 500;
         }
-        allow read: if approved() && activePost();
-        allow create: if approved() && activePost() && validComment()
+        allow read: if featureOn('community') && (approved() && activePost());
+        allow create: if featureOn('community') && (approved() && activePost() && validComment()
           && request.resource.data.keys().hasAll(['body','createdBy','authorName','createdAt'])
           && request.resource.data.keys().hasOnly(['body','createdBy','authorName','createdAt'])
           && request.resource.data.createdBy == request.auth.uid
-          && request.resource.data.authorName == userDoc().data.name && request.resource.data.createdAt == request.time;
-        allow update: if approved() && activePost() && resource.data.createdBy == request.auth.uid && validComment()
+          && request.resource.data.authorName == userDoc().data.name && request.resource.data.createdAt == request.time);
+        allow update: if featureOn('community') && (approved() && activePost() && resource.data.createdBy == request.auth.uid && validComment()
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['body','updatedAt'])
-          && request.resource.data.updatedAt == request.time;
-        allow delete: if approved() && activePost() && (permitted('communityModerate') || resource.data.createdBy == request.auth.uid);
+          && request.resource.data.updatedAt == request.time);
+        allow delete: if featureOn('community') && (approved() && activePost() && (permitted('communityModerate') || resource.data.createdBy == request.auth.uid));
       }
     }
     match /prayerRequests/{id} {
@@ -232,48 +252,49 @@ service cloud.firestore {
             || (resource.data.get('category','') == 'counseling' && counselor())
             || (pastor() && (resource.data.get('category','') == 'pastor' || resource.data.get('private',null) in [true,false])));
       }
-      allow read: if approved() && resource.data.category == 'regular';
-      allow read: if counselor() && resource.data.category == 'counseling';
-      allow read: if pastor() && resource.data.category == 'pastor';
-      allow read: if pastor() && resource.data.private in [true,false];
-      allow create: if approved() && request.resource.data.keys().hasAll(['category','request','createdBy','authorName','createdAt','status'])
+      allow read: if featureOn('prayer') && (approved() && resource.data.category == 'regular');
+      allow read: if featureOn('prayer') && (counselor() && resource.data.category == 'counseling');
+      allow read: if featureOn('prayer') && (pastor() && resource.data.category == 'pastor');
+      allow read: if featureOn('prayer') && (pastor() && resource.data.private in [true,false]);
+      allow create: if featureOn('prayer') && (approved() && request.resource.data.keys().hasAll(['category','request','createdBy','authorName','createdAt','status'])
         && request.resource.data.keys().hasOnly(['category','request','createdBy','authorName','createdAt','status'])
         && request.resource.data.category in ['regular','counseling','pastor']
         && request.resource.data.createdBy == request.auth.uid
         && request.resource.data.authorName == userDoc().data.name
         && request.resource.data.createdAt == request.time && request.resource.data.status == 'open'
-        && request.resource.data.request is string && request.resource.data.request.size() > 0 && request.resource.data.request.size() <= 1200;
-      allow update: if managePrayer()
+        && request.resource.data.request is string && request.resource.data.request.size() > 0 && request.resource.data.request.size() <= 1200);
+      allow update: if featureOn('prayer') && (managePrayer()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
-        && (request.resource.data.status in ['open','archived'] || (resource.data.get('category','') == 'regular' && request.resource.data.status == 'answered'));
+        && (request.resource.data.status in ['open','archived'] || (resource.data.get('category','') == 'regular' && request.resource.data.status == 'answered')));
       function prayerMark(uid) { return /databases/$(database)/documents/prayerRequests/$(id)/prayers/$(uid); }
       function prayerParent() { return /databases/$(database)/documents/prayerRequests/$(id); }
       function prayerOpen(d) { return d.get('category','') == 'regular' && d.status in ['open','answered']; }
-      allow update: if approved() && prayerOpen(resource.data)
+      allow update: if featureOn('prayer') && (approved() && prayerOpen(resource.data)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['prayedCount','prayerUpdatedAt'])
         && request.resource.data.prayerUpdatedAt == request.time
         && request.resource.data.prayedCount is int && request.resource.data.prayedCount >= 0
         && ((!exists(prayerMark(request.auth.uid)) && existsAfter(prayerMark(request.auth.uid))
            && request.resource.data.prayedCount == resource.data.get('prayedCount',0) + 1)
            || (exists(prayerMark(request.auth.uid)) && !existsAfter(prayerMark(request.auth.uid))
-           && request.resource.data.prayedCount == resource.data.get('prayedCount',0) - 1));
-      allow delete: if managePrayer();
+           && request.resource.data.prayedCount == resource.data.get('prayedCount',0) - 1)));
+      allow delete: if featureOn('prayer') && (managePrayer());
       match /prayers/{uid} {
         function parentChanged(delta) {
           return prayerOpen(get(prayerParent()).data)
             && getAfter(prayerParent()).data.prayerUpdatedAt == request.time
             && getAfter(prayerParent()).data.prayedCount == get(prayerParent()).data.get('prayedCount',0) + delta;
         }
-        allow get: if approved() && request.auth.uid == uid && prayerOpen(get(prayerParent()).data);
-        allow create: if approved() && request.auth.uid == uid
+        allow get: if featureOn('prayer') && (approved() && request.auth.uid == uid && prayerOpen(get(prayerParent()).data));
+        allow create: if featureOn('prayer') && (approved() && request.auth.uid == uid
           && request.resource.data.keys().hasOnly(['createdAt']) && request.resource.data.createdAt == request.time
-          && parentChanged(1);
-        allow delete: if approved() && request.auth.uid == uid && parentChanged(-1);
+          && parentChanged(1));
+        allow delete: if featureOn('prayer') && (approved() && request.auth.uid == uid && parentChanged(-1));
       }
     }
     // Social profiles contain no phone, email or street address.
     match /socialProfiles/{uid} {
-      allow read: if approved();
+      allow get: if approved() && (request.auth.uid == uid || featureOn('community') || featureOn('messaging') || permitted('calendar') || permitted('volunteer'));
+      allow list: if approved() && (featureOn('community') || featureOn('messaging') || (featureOn('calendar') && permitted('calendar')) || (featureOn('volunteer') && permitted('volunteer')));
       allow create, update: if approved() && request.auth.uid == uid
         && request.resource.data.keys().hasOnly(['displayName','bio','avatar','updatedAt'])
         && request.resource.data.displayName == userDoc().data.name
@@ -286,28 +307,28 @@ service cloud.firestore {
     function participant(f) { return request.auth.uid in [f.fromUid,f.toUid]; }
     function acceptedFriend(f) { return f.status == 'accepted'; }
     match /friendships/{id} {
-      allow get: if (approved() && participant(resource.data)) || scheduler();
-      allow list: if approved() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
-      allow create: if approved() && request.resource.data.keys().hasOnly(['fromUid','toUid','status','createdAt'])
+      allow get: if featureOn('messaging') && ((approved() && participant(resource.data)) || scheduler());
+      allow list: if featureOn('messaging') && (approved() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid));
+      allow create: if featureOn('messaging') && (approved() && request.resource.data.keys().hasOnly(['fromUid','toUid','status','createdAt'])
         && request.resource.data.fromUid == request.auth.uid
         && request.resource.data.toUid is string && request.resource.data.toUid != request.auth.uid
         && (id == request.resource.data.fromUid + '_' + request.resource.data.toUid || id == request.resource.data.toUid + '_' + request.resource.data.fromUid)
         && approvedUid(request.resource.data.toUid) && request.resource.data.status == 'pending'
-        && request.resource.data.createdAt == request.time;
-      allow update: if approved() && resource.data.toUid == request.auth.uid
+        && request.resource.data.createdAt == request.time);
+      allow update: if featureOn('messaging') && (approved() && resource.data.toUid == request.auth.uid
         && resource.data.status == 'pending' && request.resource.data.status == 'accepted'
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
-      allow delete: if approved() && participant(resource.data);
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']));
+      allow delete: if featureOn('messaging') && (approved() && participant(resource.data));
       match /messages/{messageId} {
         function friend() { return get(/databases/$(database)/documents/friendships/$(id)).data; }
-        allow read: if approved() && participant(friend()) && acceptedFriend(friend());
-        allow create: if approved() && participant(friend()) && acceptedFriend(friend())
+        allow read: if featureOn('messaging') && (approved() && participant(friend()) && acceptedFriend(friend()));
+        allow create: if featureOn('messaging') && (approved() && participant(friend()) && acceptedFriend(friend())
           && request.resource.data.keys().hasOnly(['fromUid','toUid','body','createdAt'])
           && request.resource.data.fromUid == request.auth.uid
           && request.resource.data.toUid in [friend().fromUid,friend().toUid]
           && request.resource.data.toUid != request.auth.uid
           && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 1500
-          && request.resource.data.createdAt == request.time;
+          && request.resource.data.createdAt == request.time);
       }
     }
     match /messageNotifications/{id} {
@@ -321,8 +342,8 @@ service cloud.firestore {
           && m.fromUid == request.auth.uid && m.toUid == d.uid && m.createdAt == request.time
           && d.dueAt == request.time;
       }
-      allow create, update: if approved() && validNotification(request.resource.data);
-      allow read, delete: if scheduler();
+      allow create, update: if featureOn('messaging') && (approved() && validNotification(request.resource.data));
+      allow read, delete: if featureOn('messaging') && (scheduler());
     }
     // One coalesced job per post author. Queue writes are valid only when the
     // same atomic batch creates a comment or adds/changes a reaction on their post.
@@ -349,8 +370,8 @@ service cloud.firestore {
           && ((d.kind == 'reaction' && validReactionActivity(d))
             || (d.kind == 'comment' && validCommentActivity(d)));
       }
-      allow create, update: if approved() && validCommunityJob(request.resource.data);
-      allow read, delete: if scheduler();
+      allow create, update: if featureOn('community') && (approved() && validCommunityJob(request.resource.data));
+      allow read, delete: if featureOn('community') && (scheduler());
     }
     // Helping Hands and Give & Share. Public board data is member-only;
     // response notes and coordination messages are participant-only.
@@ -390,17 +411,17 @@ service cloud.firestore {
         let key = id + '_' + request.auth.uid;
         return exists(/databases/$(database)/documents/helpResponses/$(key));
       }
-      allow get: if approved() && (resource.data.status == 'open' || resource.data.createdBy == request.auth.uid
-        || permitted('helpModerate') || (resource.data.status in ['fulfilled','closed','expired'] && hasResponse()));
+      allow get: if featureOn('help') && (approved() && (resource.data.status == 'open' || resource.data.createdBy == request.auth.uid
+        || permitted('helpModerate') || (resource.data.status in ['fulfilled','closed','expired'] && hasResponse())));
       // Queries must constrain exactly one of the allowed paths.
-      allow list: if approved() && resource.data.status == 'open';
-      allow list: if approved() && resource.data.createdBy == request.auth.uid;
-      allow list: if permitted('helpModerate') || scheduler();
-      allow create: if approved() && validListing(request.resource.data)
+      allow list: if featureOn('help') && (approved() && resource.data.status == 'open');
+      allow list: if featureOn('help') && (approved() && resource.data.createdBy == request.auth.uid);
+      allow list: if featureOn('help') && (permitted('helpModerate') || scheduler());
+      allow create: if featureOn('help') && (approved() && validListing(request.resource.data)
         && request.resource.data.createdBy == request.auth.uid
         && request.resource.data.authorName == userDoc().data.name
-        && request.resource.data.status == 'open' && request.resource.data.createdAt == request.time && validExpiry(request.resource.data);
-      allow update: if approved() && validListing(request.resource.data) && (
+        && request.resource.data.status == 'open' && request.resource.data.createdAt == request.time && validExpiry(request.resource.data));
+      allow update: if featureOn('help') && (approved() && validListing(request.resource.data) && (
         (resource.data.createdBy == request.auth.uid && resource.data.status == 'open' && listingUnexpired(resource.data)
           && ((request.resource.data.status == 'open'
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title','description','availability','adultConfirmed','notifyRequested','photos','updatedAt']))
@@ -412,21 +433,21 @@ service cloud.firestore {
           || (request.resource.data.notifyRequested == false
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['notifyRequested','updatedAt']))
         ))
-      );
+      ));
       // Legacy advertisements receive the original creation time + 30 days.
-      allow update: if permitted('helpModerate') && !('expiresAt' in resource.data) && resource.data.createdAt is timestamp
+      allow update: if featureOn('help') && (permitted('helpModerate') && !('expiresAt' in resource.data) && resource.data.createdAt is timestamp
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['expiryDays','expiresAt'])
         && request.resource.data.expiryDays == 30 && request.resource.data.expiresAt is timestamp
         && request.resource.data.expiresAt >= resource.data.createdAt + duration.value(30,'d') - duration.value(1,'m')
-        && request.resource.data.expiresAt <= resource.data.createdAt + duration.value(30,'d') + duration.value(1,'m');
+        && request.resource.data.expiresAt <= resource.data.createdAt + duration.value(30,'d') + duration.value(1,'m'));
       // Expired ads are reduced to a tombstone. No photos or ad content remain.
       // No scheduler access to response notes or private coordination.
-      allow update: if scheduler() && resource.data.expiresAt is timestamp && resource.data.expiresAt <= request.time
+      allow update: if featureOn('help') && (scheduler() && resource.data.expiresAt is timestamp && resource.data.expiresAt <= request.time
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','title','description','availability','photos','notifyRequested','expiresAt','expiredAt'])
         && request.resource.data.status == 'expired' && request.resource.data.title == 'Expired advertisement'
         && request.resource.data.description == '' && request.resource.data.availability == ''
         && request.resource.data.photos == [] && request.resource.data.notifyRequested == false
-        && request.resource.data.expiresAt == null && request.resource.data.expiredAt == resource.data.expiresAt;
+        && request.resource.data.expiresAt == null && request.resource.data.expiredAt == resource.data.expiresAt);
     }
     match /helpResponses/{id} {
       function validResponse(d) {
@@ -439,14 +460,14 @@ service cloud.firestore {
           && (l.category != 'Babysitting' || d.adultConfirmed == true)
           && l.status == 'open' && listingUnexpired(l) && d.updatedAt == request.time;
       }
-      allow get: if approved() && helpParticipant(resource.data);
-      allow list: if approved() && resource.data.ownerUid == request.auth.uid;
-      allow list: if approved() && resource.data.respondentUid == request.auth.uid;
-      allow create: if approved() && validResponse(request.resource.data)
+      allow get: if featureOn('help') && (approved() && helpParticipant(resource.data));
+      allow list: if featureOn('help') && (approved() && resource.data.ownerUid == request.auth.uid);
+      allow list: if featureOn('help') && (approved() && resource.data.respondentUid == request.auth.uid);
+      allow create: if featureOn('help') && (approved() && validResponse(request.resource.data)
         && request.resource.data.respondentUid == request.auth.uid
         && request.resource.data.respondentName == userDoc().data.name
-        && request.resource.data.status == 'pending' && request.resource.data.createdAt == request.time;
-      allow update: if approved() && validResponse(request.resource.data) && (
+        && request.resource.data.status == 'pending' && request.resource.data.createdAt == request.time);
+      allow update: if featureOn('help') && (approved() && validResponse(request.resource.data) && (
         (request.auth.uid == resource.data.ownerUid
           && ((resource.data.status == 'pending' && request.resource.data.status in ['accepted','declined'])
             || (resource.data.status == 'accepted' && request.resource.data.status == 'declined'))
@@ -457,19 +478,19 @@ service cloud.firestore {
         || (request.auth.uid == resource.data.respondentUid
           && resource.data.status == 'withdrawn' && request.resource.data.status == 'pending'
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','note','adultConfirmed','updatedAt']))
-      );
+      ));
       match /messages/{messageId} {
         function response() { return get(/databases/$(database)/documents/helpResponses/$(id)).data; }
         function canReadThread() {
           let r = response();
           return approved() && helpParticipant(r) && r.status == 'accepted' && helpListing(r.listingId).status in ['open','fulfilled','closed'] && listingUnexpired(helpListing(r.listingId));
         }
-        allow read: if canReadThread();
-        allow create: if canReadThread() && helpListing(response().listingId).status == 'open'
+        allow read: if featureOn('help') && (canReadThread());
+        allow create: if featureOn('help') && (canReadThread() && helpListing(response().listingId).status == 'open'
           && request.resource.data.keys().hasOnly(['fromUid','body','createdAt'])
           && request.resource.data.fromUid == request.auth.uid
           && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 1000
-          && request.resource.data.createdAt == request.time;
+          && request.resource.data.createdAt == request.time);
       }
     }
     // A coalesced, generic alert for the other participant only. The proof
@@ -497,8 +518,8 @@ service cloud.firestore {
           && ((d.kind in ['response','decision'] && responseJob(d,r,path))
             || (d.kind == 'message' && messageJob(d,r)));
       }
-      allow create, update: if approved() && validHelpJob(request.resource.data);
-      allow read, delete: if scheduler();
+      allow create, update: if featureOn('help') && (approved() && validHelpJob(request.resource.data));
+      allow read, delete: if featureOn('help') && (scheduler());
     }
 
     function activeVolunteer(d) { return d.status in ['signed_up','confirmed','running_late','on_my_way','here','no_show']; }
@@ -518,15 +539,15 @@ service cloud.firestore {
           && d.startAt is timestamp && d.endAt is timestamp && d.startAt < d.endAt
           && d.cancelled is bool && textField(d,'location',160) && textField(d,'instructions',1000);
       }
-      allow read: if approved() || scheduler();
-      allow create: if permitted('volunteer') && validShift(request.resource.data)
+      allow read: if featureOn('volunteer') && (approved() || scheduler());
+      allow create: if featureOn('volunteer') && (permitted('volunteer') && validShift(request.resource.data)
         && request.resource.data.keys().hasOnly(['title','capacity','date','start','end','startAt','endAt','location','instructions','taken','cancelled','createdAt','createdBy'])
         && request.resource.data.taken == 0 && request.resource.data.cancelled == false
-        && request.resource.data.startAt > request.time && request.resource.data.createdAt == request.time && request.resource.data.createdBy == request.auth.uid;
-      allow update: if validShift(request.resource.data)
+        && request.resource.data.startAt > request.time && request.resource.data.createdAt == request.time && request.resource.data.createdBy == request.auth.uid);
+      allow update: if featureOn('volunteer') && (validShift(request.resource.data)
         && ((permitted('volunteer') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['taken','cancelled']))
           || (approved() && resource.data.cancelled == false && request.time < resource.data.endAt
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['taken']) && volunteerDelta(id)));
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['taken']) && volunteerDelta(id))));
     }
     match /volunteerSignups/{id} {
       function shift(d) { return get(/databases/$(database)/documents/volunteerShifts/$(d.shiftId)).data; }
@@ -547,16 +568,16 @@ service cloud.firestore {
           || (d.status in ['running_late','on_my_way','here'] && resource.data.status in ['signed_up','confirmed','running_late','on_my_way'] && d.status != resource.data.status && request.time >= start-duration.value(120,'m'))
           || (d.status == 'cannot_attend' && resource.data.status in ['signed_up','confirmed','running_late','on_my_way']);
       }
-      allow get: if (approved() && (permitted('volunteer') || (resource == null && id.matches("^.+_" + request.auth.uid + "$")) || (resource != null && resource.data.uid == request.auth.uid))) || scheduler();
-      allow list: if (approved() && (resource.data.uid == request.auth.uid || permitted('volunteer'))) || scheduler();
-      allow create: if approved() && request.resource.data.uid == request.auth.uid
+      allow get: if featureOn('volunteer') && ((approved() && (permitted('volunteer') || (resource == null && id.matches("^.+_" + request.auth.uid + "$")) || (resource != null && resource.data.uid == request.auth.uid))) || scheduler());
+      allow list: if featureOn('volunteer') && ((approved() && (resource.data.uid == request.auth.uid || permitted('volunteer'))) || scheduler());
+      allow create: if featureOn('volunteer') && (approved() && request.resource.data.uid == request.auth.uid
         && id == request.resource.data.shiftId + '_' + request.auth.uid
         && request.resource.data.keys().hasOnly(['shiftId','uid','name','status','createdAt','updatedAt','nextReminderAt'])
         && request.resource.data.name == userDoc().data.name && request.resource.data.status == 'signed_up'
         && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time
         && openShift(request.resource.data) && request.time < shift(request.resource.data).startAt
-        && validReminder(request.resource.data) && countMatches(request.resource.data,0);
-      allow update: if ((approved()
+        && validReminder(request.resource.data) && countMatches(request.resource.data,0));
+      allow update: if (featureOn('volunteer') || (admin() && get(/databases/$(database)/documents/users/$(resource.data.uid)).data.status in ['deleting','deleted'] && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']))) && (((approved()
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt','nextReminderAt'])
           && request.resource.data.updatedAt == request.time && validReminder(request.resource.data)
           && countMatches(request.resource.data,countVolunteer(resource.data))
@@ -565,7 +586,7 @@ service cloud.firestore {
         || (admin() && get(/databases/$(database)/documents/users/$(resource.data.uid)).data.status in ['deleting','deleted']
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']) && request.resource.data.name == 'Deleted member')
         || (scheduler() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nextReminderAt']) && validReminder(request.resource.data)
-          && (request.resource.data.nextReminderAt == null || request.resource.data.nextReminderAt > resource.data.nextReminderAt)));
+          && (request.resource.data.nextReminderAt == null || request.resource.data.nextReminderAt > resource.data.nextReminderAt))));
     }
     // Coalesced admin alert; proof requires a genuine self-signup/status
     // change in the same atomic write. Scheduler verifies admin recipients.
@@ -581,8 +602,8 @@ service cloud.firestore {
           && d.dueAt == request.time && r.updatedAt == request.time
           && (!exists(p) || get(p).data.status != r.status);
       }
-      allow create, update: if approved() && validStatusJob(request.resource.data);
-      allow read, delete: if scheduler();
+      allow create, update: if featureOn('volunteer') && (approved() && validStatusJob(request.resource.data));
+      allow read, delete: if featureOn('volunteer') && (scheduler());
     }
     match /adminNotificationEligibility/{uid} {
       allow get: if scheduler() && approvedUid(uid)
@@ -595,7 +616,8 @@ service cloud.firestore {
     }
     match /siteSettings/{id} {
       allow read: if true;
-      allow write: if admin();
+      allow create, update: if admin() && (id != 'features' || validFeatures(request.resource.data));
+      allow delete: if admin() && id != 'features';
       allow create: if id == 'public' && permitted('churchInfo') && request.resource.data.keys().hasOnly(['churchInfo']);
       allow create: if id == 'public' && permitted('specialHours') && request.resource.data.keys().hasOnly(['specialHours']);
       allow create: if id == 'public' && permitted('content') && request.resource.data.keys().hasOnly(['content']);
@@ -624,10 +646,10 @@ service cloud.firestore {
             || (d.get('days',[]).size() > 0 && d.start.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$') && d.end.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$') && int(d.start.split(':')[0]) * 60 + int(d.start.split(':')[1]) < int(d.end.split(':')[0]) * 60 + int(d.end.split(':')[1])))
           && textField(d,'location',120) && textField(d,'ages',60) && d.get('capacity',0) is int && d.get('capacity',0) >= 0 && d.get('capacity',0) <= 100;
       }
-      allow read: if approved();
-      allow create: if permitted('childManage') && validClass(request.resource.data) && request.resource.data.createdAt == request.time;
-      allow update: if permitted('childManage') && validClass(request.resource.data)
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','description','active','updatedAt','days','start','end','location','ages','capacity']);
+      allow read: if featureOn('children') && (approved());
+      allow create: if featureOn('children') && (permitted('childManage') && validClass(request.resource.data) && request.resource.data.createdAt == request.time);
+      allow update: if featureOn('children') && (permitted('childManage') && validClass(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','description','active','updatedAt','days','start','end','location','ages','capacity']));
     }
     match /children/{id} {
       function guardian(d) { return approved() && request.auth.uid in d.guardianUids; }
@@ -665,19 +687,19 @@ service cloud.firestore {
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['classId','updatedAt'])
           && (classAssigned(resource.data.classId) || enrollmentApproved(d));
       }
-      allow get: if childRead(resource.data);
-      allow list: if permitted('childManage');
-      allow list: if guardian(resource.data);
-      allow list: if classViewer(resource.data.classId);
-      allow create: if permitted('childManage') && validChild(request.resource.data)
-        && validGuardians(request.resource.data) && validClassLink(request.resource.data) && request.resource.data.createdAt == request.time;
-      allow update: if validChild(request.resource.data) && (
+      allow get: if featureOn('children') && (childRead(resource.data));
+      allow list: if featureOn('children') && (permitted('childManage'));
+      allow list: if featureOn('children') && (guardian(resource.data));
+      allow list: if featureOn('children') && (classViewer(resource.data.classId));
+      allow create: if featureOn('children') && (permitted('childManage') && validChild(request.resource.data)
+        && validGuardians(request.resource.data) && validClassLink(request.resource.data) && request.resource.data.createdAt == request.time);
+      allow update: if featureOn('children') && (validChild(request.resource.data) && (
         (permitted('childManage') && request.resource.data.createdAt == resource.data.createdAt
           && (request.resource.data.guardianUids == resource.data.guardianUids || validGuardians(request.resource.data))
           && (request.resource.data.classId == resource.data.classId || validClassLink(request.resource.data)))
         || enrollChange(request.resource.data)
         || (scopedEdit(resource.data,'childEdit')
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['firstName','lastName','birthDate','emergencyName','emergencyPhone','pickupNames','allergyNotes','dietaryNotes','updatedAt'])));
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['firstName','lastName','birthDate','emergencyName','emergencyPhone','pickupNames','allergyNotes','dietaryNotes','updatedAt']))));
       match /attendance/{date} {
         function child() { return get(/databases/$(database)/documents/children/$(id)).data; }
         function validAttendance(d) {
@@ -699,15 +721,15 @@ service cloud.firestore {
             && d.status == 'checked_out' && d.checkedInAt == resource.data.checkedInAt && d.checkedOutAt == request.time
             && d.pickupName is string && d.pickupName.size() > 0 && d.pickupName.size() <= 100;
         }
-        allow read: if childRead(child());
-        allow create, update: if validAttendance(request.resource.data) && child().active == true
-          && (normalMark(request.resource.data) || checkIn(request.resource.data) || checkOut(request.resource.data));
+        allow read: if featureOn('children') && (childRead(child()));
+        allow create, update: if featureOn('children') && (validAttendance(request.resource.data) && child().active == true
+          && (normalMark(request.resource.data) || checkIn(request.resource.data) || checkOut(request.resource.data)));
       }
     }
     // Minimal staff directory: display only, never a source of authorization.
     match /ministryStaff/{uid} {
       function target() { return getAfter(/databases/$(database)/documents/users/$(uid)).data; }
-      allow read: if approved() && resource.data.active == true;
+      allow read: if featureOn('children') && (approved() && resource.data.active == true);
       allow delete: if admin() && (target().status != 'approved' || target().get('classIds',[]).size() == 0 || !target().get('positions',[]).hasAny(['teacher','aide']));
       allow create, update: if admin() && request.resource.data.keys().hasOnly(['name','positions','classIds','active','updatedAt'])
         && request.resource.data.name == target().name && request.resource.data.positions is list && request.resource.data.positions.hasOnly(['teacher','aide']) && request.resource.data.positions.size() > 0 && target().get('positions',[]).hasAll(request.resource.data.positions)
@@ -716,25 +738,25 @@ service cloud.firestore {
     }
     // Private member calendar bookmarks; never grant access to other users.
     match /users/{uid}/savedEvents/{id} {
-      allow read, delete: if approved() && request.auth.uid == uid;
-      allow create, update: if approved() && request.auth.uid == uid
+      allow read, delete: if featureOn('calendar') && (approved() && request.auth.uid == uid);
+      allow create, update: if featureOn('calendar') && (approved() && request.auth.uid == uid
         && request.resource.data.keys().hasOnly(['eventId','date','savedAt'])
         && request.resource.data.eventId is string && request.resource.data.eventId.size() <= 128
         && request.resource.data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && id == request.resource.data.eventId + '_' + request.resource.data.date
-        && request.resource.data.savedAt == request.time;
+        && request.resource.data.savedAt == request.time);
     }
     // Private reference index keeps the dashboard from reading every calendar
     // occurrence on each visit. Existing RSVP documents remain authoritative.
     match /users/{uid}/rsvpRefs/{key} {
-      allow read, delete: if approved() && request.auth.uid == uid;
-      allow create, update: if approved() && request.auth.uid == uid
+      allow read, delete: if featureOn('calendar') && (approved() && request.auth.uid == uid);
+      allow create, update: if featureOn('calendar') && (approved() && request.auth.uid == uid
         && request.resource.data.keys().hasOnly(['eventId','date','savedAt'])
         && request.resource.data.eventId is string && request.resource.data.eventId.size() <= 128
         && request.resource.data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && key == request.resource.data.eventId + '_' + request.resource.data.date
         && request.resource.data.savedAt == request.time
-        && getAfter(/databases/$(database)/documents/events/$(request.resource.data.eventId)/occurrences/$(request.resource.data.date)/rsvps/$(uid)).data.status in ['going','maybe'];
+        && getAfter(/databases/$(database)/documents/events/$(request.resource.data.eventId)/occurrences/$(request.resource.data.date)/rsvps/$(uid)).data.status in ['going','maybe']);
     }
     function classExistsActive(id) {
       return id is string && id != '' && get(/databases/$(database)/documents/ministryClasses/$(id)).data.active == true;
@@ -749,9 +771,9 @@ service cloud.firestore {
           && child.active == true && d.childName == child.firstName + ' ' + child.lastName
           && d.status == 'pending' && classExistsActive(d.classId) && d.updatedAt == request.time;
       }
-      allow read: if approved() && (resource.data.guardianUid == request.auth.uid || permitted('childManage') || classAction('childEnroll',resource.data.classId));
-      allow create: if approved() && requestValid(request.resource.data);
-      allow update: if approved() && (
+      allow read: if featureOn('children') && (approved() && (resource.data.guardianUid == request.auth.uid || permitted('childManage') || classAction('childEnroll',resource.data.classId)));
+      allow create: if featureOn('children') && (approved() && requestValid(request.resource.data));
+      allow update: if featureOn('children') && (approved() && (
         (requestValid(request.resource.data))
         || ((permitted('childManage') || classAction('childEnroll',resource.data.classId))
           && resource.data.status == 'pending'
@@ -761,8 +783,8 @@ service cloud.firestore {
           && (request.resource.data.status == 'declined' ||
             (linkedChild().active == true && resource.data.guardianUid in linkedChild().guardianUids
             && getAfter(/databases/$(database)/documents/children/$(id)).data.classId == resource.data.classId
-            && getAfter(/databases/$(database)/documents/children/$(id)).data.updatedAt == request.time))));
-      allow delete: if approved() && resource.data.guardianUid == request.auth.uid && resource.data.status == 'pending';
+            && getAfter(/databases/$(database)/documents/children/$(id)).data.updatedAt == request.time)))));
+      allow delete: if featureOn('children') && (approved() && resource.data.guardianUid == request.auth.uid && resource.data.status == 'pending');
     }
     function pantryReadable() {
       return permitted('pantryView') || permitted('pantryManage') || permitted('pantryReserve') || permitted('pantryReports');
@@ -807,13 +829,13 @@ service cloud.firestore {
         && after.stock == get(p).data.stock - (d.status == 'received' ? before : 0);
     }
     match /refreshmentNeeds/{id} {
-      allow read: if approved() || scheduler();
-      allow create: if staffNeed(request.resource.data) && publishNeed(request.resource.data)
+      allow read: if featureOn('refreshments') && (approved() || scheduler());
+      allow create: if featureOn('refreshments') && (staffNeed(request.resource.data) && publishNeed(request.resource.data)
         && validNeed(request.resource.data) && classExistsActive(request.resource.data.classId)
         && request.resource.data.createdBy == request.auth.uid && request.resource.data.createdAt == request.time
         && request.resource.data.status == 'open' && request.resource.data.pledged == 0 && request.resource.data.dueAt > request.time
-        && (request.resource.data.reserved == 0 || reserveProof(id,request.resource.data,0));
-      allow update: if validNeed(request.resource.data) && resource.data.status == 'open' && (
+        && (request.resource.data.reserved == 0 || reserveProof(id,request.resource.data,0)));
+      allow update: if featureOn('refreshments') && (validNeed(request.resource.data) && resource.data.status == 'open' && (
         (staffNeed(resource.data) && request.resource.data.classId == resource.data.classId
           && request.resource.data.createdBy == resource.data.createdBy && request.resource.data.createdAt == resource.data.createdAt
           && request.resource.data.pledged == resource.data.pledged
@@ -826,10 +848,10 @@ service cloud.firestore {
             || (request.resource.data.status in ['received','cancelled'] && request.resource.data.reserved == 0
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','reserved','updatedAt','nextCheckAt']))))
         || (approved() && resource.data.mode in ['volunteer','donation','optional'] && resource.data.dueAt > request.time
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pledged','updatedAt']) && pledgeDelta(id)));
-      allow update: if scheduler() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nextCheckAt'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pledged','updatedAt']) && pledgeDelta(id))));
+      allow update: if featureOn('refreshments') && (scheduler() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nextCheckAt'])
         && supplyReminder(resource.data.dueAt,request.resource.data.nextCheckAt)
-        && (request.resource.data.nextCheckAt == null || request.resource.data.nextCheckAt > resource.data.nextCheckAt);
+        && (request.resource.data.nextCheckAt == null || request.resource.data.nextCheckAt > resource.data.nextCheckAt));
 
     }
     match /refreshmentPledges/{id} {
@@ -843,14 +865,14 @@ service cloud.firestore {
           && d.updatedAt == request.time && supplyReminder(n.dueAt,d.nextReminderAt) && ((d.quantity > 0 && n.reminders) || d.nextReminderAt == null) && n.status == 'open' && n.mode in ['volunteer','donation','optional'] && n.dueAt > request.time
           && getAfter(p).data.pledged == n.pledged + d.quantity - prev && getAfter(p).data.updatedAt == request.time;
       }
-      allow get: if scheduler() || (approved() && ((resource == null && id.matches("^.+_" + request.auth.uid + "$"))
-        || (resource != null && (resource.data.uid == request.auth.uid || staffNeed(resource.data)))));
-      allow list: if scheduler() || (approved() && (resource.data.uid == request.auth.uid || staffNeed(resource.data)));
-      allow create: if approved() && validPledge(request.resource.data);
-      allow update: if approved() && resource.data.uid == request.auth.uid && request.resource.data.needId == resource.data.needId && validPledge(request.resource.data);
-      allow update: if scheduler() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nextReminderAt'])
+      allow get: if featureOn('refreshments') && (scheduler() || (approved() && ((resource == null && id.matches("^.+_" + request.auth.uid + "$"))
+        || (resource != null && (resource.data.uid == request.auth.uid || staffNeed(resource.data))))));
+      allow list: if featureOn('refreshments') && (scheduler() || (approved() && (resource.data.uid == request.auth.uid || staffNeed(resource.data))));
+      allow create: if featureOn('refreshments') && (approved() && validPledge(request.resource.data));
+      allow update: if featureOn('refreshments') && (approved() && resource.data.uid == request.auth.uid && request.resource.data.needId == resource.data.needId && validPledge(request.resource.data));
+      allow update: if featureOn('refreshments') && (scheduler() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nextReminderAt'])
         && supplyReminder(get(needPath(resource.data.needId)).data.dueAt,request.resource.data.nextReminderAt)
-        && (request.resource.data.nextReminderAt == null || request.resource.data.nextReminderAt > resource.data.nextReminderAt);
+        && (request.resource.data.nextReminderAt == null || request.resource.data.nextReminderAt > resource.data.nextReminderAt));
     }
     match /pantryItems/{id} {
       function validStock(d) {
@@ -878,20 +900,20 @@ service cloud.firestore {
           && ((permitted('pantryManage') && m.kind in ['donation','purchase','adjustment','discard'] && m.needId == '' && d.reserved == resource.data.reserved)
             || linkedReservation(m));
       }
-      allow read: if pantryReadable();
-      allow create: if permitted('pantryManage') && validStock(request.resource.data)
-        && request.resource.data.stock == 0 && request.resource.data.reserved == 0 && request.resource.data.lastMovementId == '' && request.resource.data.createdAt == request.time;
-      allow update: if validStock(request.resource.data) && (
+      allow read: if featureOn('pantry') && (pantryReadable());
+      allow create: if featureOn('pantry') && (permitted('pantryManage') && validStock(request.resource.data)
+        && request.resource.data.stock == 0 && request.resource.data.reserved == 0 && request.resource.data.lastMovementId == '' && request.resource.data.createdAt == request.time);
+      allow update: if featureOn('pantry') && (validStock(request.resource.data) && (
         (permitted('pantryManage') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','unit','minimum','expiry','active','updatedAt'])
           && (resource.data.reserved == 0 || (request.resource.data.name == resource.data.name && request.resource.data.unit == resource.data.unit && request.resource.data.active == true)))
-        || movementProof(request.resource.data));
+        || movementProof(request.resource.data)));
       match /movements/{mid} {
         function item() { return pantryPath(id); }
-        allow read: if permitted('pantryManage') || permitted('pantryReports');
-        allow create: if pantryReadable() && request.resource.data.keys().hasOnly(['kind','needId','note','stockBefore','stockAfter','reservedBefore','reservedAfter','actorUid','at'])
+        allow read: if featureOn('pantry') && (permitted('pantryManage') || permitted('pantryReports'));
+        allow create: if featureOn('pantry') && (pantryReadable() && request.resource.data.keys().hasOnly(['kind','needId','note','stockBefore','stockAfter','reservedBefore','reservedAfter','actorUid','at'])
           && request.resource.data.actorUid == request.auth.uid && request.resource.data.at == request.time
           && textField(request.resource.data,'note',160) && textField(request.resource.data,'needId',128)
-          && get(item()).data.lastMovementId != mid && getAfter(item()).data.lastMovementId == mid && getAfter(item()).data.updatedAt == request.time;
+          && get(item()).data.lastMovementId != mid && getAfter(item()).data.lastMovementId == mid && getAfter(item()).data.updatedAt == request.time);
       }
     }
     // Fellowship uses one canonical calendar event/RSVP and standard volunteer shifts.
@@ -901,8 +923,8 @@ service cloud.firestore {
       return e.fellowship == true && e.cancelled == false && e.fellowshipEndAt > request.time;
     }
     match /fellowshipMeals/{id} {
-      allow read: if approved();
-      allow create: if permitted('fellowship') && permitted('calendar')
+      allow read: if featureOn('fellowship') && (approved());
+      allow create: if featureOn('fellowship') && (permitted('fellowship') && permitted('calendar')
         && request.resource.data.keys().hasAll(['eventId','shiftIds','createdBy','createdAt'])
         && request.resource.data.keys().hasOnly(['eventId','shiftIds','createdBy','createdAt'])
         && request.resource.data.eventId == id && request.resource.data.createdBy == request.auth.uid
@@ -910,7 +932,7 @@ service cloud.firestore {
         && request.resource.data.shiftIds.size() <= 2
         && getAfter(mealEventPath(id)).data.fellowship == true
         && getAfter(mealEventPath(id)).data.mealShiftIds == request.resource.data.shiftIds
-        && getAfter(mealEventPath(id)).data.createdAt == request.time;
+        && getAfter(mealEventPath(id)).data.createdAt == request.time);
     }
     function mealItemPath(id) { return /databases/$(database)/documents/mealItems/$(id); }
     function mealPledgePath(id) { let key = id + '_' + request.auth.uid; return /databases/$(database)/documents/mealPledges/$(key); }
@@ -930,16 +952,16 @@ service cloud.firestore {
           && whole(d.quantity,1,1000) && whole(d.pledged,0,d.quantity)
           && textField(d,'notes',240) && d.active is bool && d.updatedAt == request.time;
       }
-      allow read: if approved();
-      allow create: if permitted('fellowship') && validItem(request.resource.data)
+      allow read: if featureOn('fellowship') && (approved());
+      allow create: if featureOn('fellowship') && (permitted('fellowship') && validItem(request.resource.data)
         && mealOpen(request.resource.data.mealId) && request.resource.data.pledged == 0
         && request.resource.data.active == true && request.resource.data.createdAt == request.time
-        && exists(/databases/$(database)/documents/fellowshipMeals/$(request.resource.data.mealId));
-      allow update: if validItem(request.resource.data) && mealOpen(resource.data.mealId) && (
+        && exists(/databases/$(database)/documents/fellowshipMeals/$(request.resource.data.mealId)));
+      allow update: if featureOn('fellowship') && (validItem(request.resource.data) && mealOpen(resource.data.mealId) && (
         (permitted('fellowship') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title','unit','category','quantity','notes','active','updatedAt'])
           && (resource.data.pledged == 0 || (request.resource.data.active == true && request.resource.data.title == resource.data.title && request.resource.data.unit == resource.data.unit)))
         || (approved() && resource.data.active == true
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pledged','updatedAt']) && mealDelta(id)));
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pledged','updatedAt']) && mealDelta(id))));
     }
     match /mealPledges/{id} {
       function validMealPledge(d) {
@@ -953,10 +975,10 @@ service cloud.firestore {
           && item.active == true && mealOpen(item.mealId)
           && getAfter(p).data.pledged == item.pledged + d.quantity - prev && getAfter(p).data.updatedAt == request.time;
       }
-      allow get: if approved() && (permitted('fellowship') || (resource == null && id.matches('^.+_' + request.auth.uid + '$')) || (resource != null && resource.data.uid == request.auth.uid));
-      allow list: if approved() && (permitted('fellowship') || resource.data.uid == request.auth.uid);
-      allow create: if approved() && validMealPledge(request.resource.data);
-      allow update: if approved() && resource.data.uid == request.auth.uid && request.resource.data.itemId == resource.data.itemId && validMealPledge(request.resource.data);
+      allow get: if featureOn('fellowship') && (approved() && (permitted('fellowship') || (resource == null && id.matches('^.+_' + request.auth.uid + '$')) || (resource != null && resource.data.uid == request.auth.uid)));
+      allow list: if featureOn('fellowship') && (approved() && (permitted('fellowship') || resource.data.uid == request.auth.uid));
+      allow create: if featureOn('fellowship') && (approved() && validMealPledge(request.resource.data));
+      allow update: if featureOn('fellowship') && (approved() && resource.data.uid == request.auth.uid && request.resource.data.itemId == resource.data.itemId && validMealPledge(request.resource.data));
     }
 
     // Church Life: opt-in month/day only, moderated testimonies, private votes.
@@ -969,25 +991,25 @@ service cloud.firestore {
         || v.matches('^(0[469]|11)-(0[1-9]|[12][0-9]|30)$') || v.matches('^02-(0[1-9]|1[0-9]|2[0-9])$'));
     }
     match /celebrations/{uid} {
-      allow read: if approved();
-      allow create, update: if approved() && request.auth.uid == uid
+      allow read: if featureOn('celebrations') && (approved());
+      allow create, update: if featureOn('celebrations') && (approved() && request.auth.uid == uid
         && request.resource.data.keys().hasOnly(['name','birthday','anniversary','updatedAt'])
         && request.resource.data.name == userDoc().data.name && monthDay(request.resource.data.birthday)
         && monthDay(request.resource.data.anniversary) && (request.resource.data.birthday != '' || request.resource.data.anniversary != '')
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.updatedAt == request.time);
       allow delete: if approved() && (request.auth.uid == uid || admin() || permitted('memberApprove'));
     }
     match /testimonies/{id} {
-      allow read: if approved() && (resource.data.status == 'published' || resource.data.createdBy == request.auth.uid || permitted('engagement'));
+      allow read: if featureOn('testimonies') && (approved() && (resource.data.status == 'published' || resource.data.createdBy == request.auth.uid || permitted('engagement')));
 
-      allow create: if approved() && request.resource.data.keys().hasOnly(['title','body','createdBy','authorName','status','createdAt'])
+      allow create: if featureOn('testimonies') && (approved() && request.resource.data.keys().hasOnly(['title','body','createdBy','authorName','status','createdAt'])
         && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 100
         && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 2400
         && request.resource.data.createdBy == request.auth.uid && request.resource.data.authorName == userDoc().data.name
-        && request.resource.data.status == 'pending' && request.resource.data.createdAt == request.time;
-      allow update: if permitted('engagement') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
-        && request.resource.data.status in ['pending','published','declined'];
-      allow delete: if approved() && (resource.data.createdBy == request.auth.uid || permitted('engagement'));
+        && request.resource.data.status == 'pending' && request.resource.data.createdAt == request.time);
+      allow update: if featureOn('testimonies') && (permitted('engagement') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status in ['pending','published','declined']);
+      allow delete: if featureOn('testimonies') && (approved() && (resource.data.createdBy == request.auth.uid || permitted('engagement')));
     }
     function optionText(v, max) { return v is string && v.size() > 0 && v.size() <= max; }
     function pollOptions(o) {
@@ -1013,41 +1035,163 @@ service cloud.firestore {
           && countDelta('a',b,a,old,next) && countDelta('b',b,a,old,next)
           && countDelta('c',b,a,old,next) && countDelta('d',b,a,old,next) && countDelta('e',b,a,old,next);
       }
-      allow read: if approved();
-      allow create: if permitted('engagement') && request.resource.data.keys().hasOnly(['question','options','counts','status','closeDate','closesAt','createdBy','createdAt','updatedAt'])
+      allow read: if featureOn('polls') && (approved());
+      allow create: if featureOn('polls') && (permitted('engagement') && request.resource.data.keys().hasOnly(['question','options','counts','status','closeDate','closesAt','createdBy','createdAt','updatedAt'])
         && optionText(request.resource.data.question,160) && pollOptions(request.resource.data.options)
         && request.resource.data.counts == {'a':0,'b':0,'c':0,'d':0,'e':0}
         && request.resource.data.status == 'open' && request.resource.data.closeDate is string
         && request.resource.data.closeDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && request.resource.data.closesAt is timestamp && request.resource.data.closesAt > request.time
-        && request.resource.data.createdBy == request.auth.uid && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time;
-      allow update: if permitted('engagement') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
-        && request.resource.data.status in ['closed','archived'];
-      allow update: if approved() && votingOpen(resource.data)
+        && request.resource.data.createdBy == request.auth.uid && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time);
+      allow update: if featureOn('polls') && (permitted('engagement') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status in ['closed','archived']);
+      allow update: if featureOn('polls') && (approved() && votingOpen(resource.data)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['counts','updatedAt'])
-        && request.resource.data.updatedAt == request.time && validVoteChange();
+        && request.resource.data.updatedAt == request.time && validVoteChange());
       match /votes/{uid} {
         function ballotParentChanged() {
           return votingOpen(get(pollPath()).data) && getAfter(pollPath()).data.updatedAt == request.time
             && getAfter(pollPath()).data.counts != get(pollPath()).data.counts;
         }
-        allow get: if approved() && request.auth.uid == uid;
-        allow create, update: if approved() && request.auth.uid == uid && ballotParentChanged()
+        allow get: if featureOn('polls') && (approved() && request.auth.uid == uid);
+        allow create, update: if featureOn('polls') && (approved() && request.auth.uid == uid && ballotParentChanged()
           && request.resource.data.keys().hasOnly(['choice','updatedAt'])
-          && validChoice(request.resource.data.choice,get(pollPath()).data.options.size()) && request.resource.data.updatedAt == request.time;
-        allow delete: if approved() && request.auth.uid == uid && ballotParentChanged();
+          && validChoice(request.resource.data.choice,get(pollPath()).data.options.size()) && request.resource.data.updatedAt == request.time);
+        allow delete: if featureOn('polls') && (approved() && request.auth.uid == uid && ballotParentChanged());
       }
     }
+    // Trivia v2.4.1. The immutable shuffled bank is a static website file.
+    // Firestore determines the legitimate round and sequence on server time,
+    // accepts one immutable ballot per approved member, and checks every count.
+    function triviaQuestion(d) {
+      return optionText(d.question,180) && d.options is list && d.options.size() == 4
+        && optionText(d.options[0],100) && optionText(d.options[1],100)
+        && optionText(d.options[2],100) && optionText(d.options[3],100)
+        && d.options.toSet().size() == 4
+        && d.correct is int && d.correct >= 0 && d.correct < 4 && optionText(d.reference,120);
+    }
     match /triviaQuestions/{id} {
-      allow read: if approved() && (resource.data.active == true || permitted('engagement'));
-      allow create: if permitted('engagement') && request.resource.data.keys().hasOnly(['question','options','correct','reference','active','createdAt'])
-        && optionText(request.resource.data.question,180) && request.resource.data.options is list && request.resource.data.options.size() == 4
-        && optionText(request.resource.data.options[0],100) && optionText(request.resource.data.options[1],100)
-        && optionText(request.resource.data.options[2],100) && optionText(request.resource.data.options[3],100)
-        && request.resource.data.correct is int && request.resource.data.correct >= 0 && request.resource.data.correct < 4
-        && optionText(request.resource.data.reference,120) && request.resource.data.active == true && request.resource.data.createdAt == request.time;
-      allow update: if permitted('engagement') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active'])
-        && request.resource.data.active is bool;
+      allow read: if featureOn('trivia') && (approved() && (resource.data.active == true || permitted('engagement')));
+      allow create: if featureOn('trivia') && (permitted('engagement') && request.resource.data.keys().hasOnly(['question','options','correct','reference','active','createdAt'])
+        && triviaQuestion(request.resource.data) && request.resource.data.active == true && request.resource.data.createdAt == request.time);
+      allow update: if featureOn('trivia') && (permitted('engagement') && triviaQuestion(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['question','options','correct','reference','active'])
+        && request.resource.data.active is bool);
+    }
+    function triviaSettingsPath() { return /databases/$(database)/documents/triviaSettings/main; }
+    function triviaDefault() { return {'startMs':1767247200000,'mode':'daily','sequence':0}; }
+    function triviaConfig() {
+      return exists(triviaSettingsPath()) ? get(triviaSettingsPath()).data
+        : {'previous':null,'current':triviaDefault(),'next':null};
+    }
+    function triviaPeriod(mode) { return mode == 'twice' ? 43200000 : 86400000; }
+    function triviaSegment(c,t) {
+      return c.next != null && c.next.startMs <= t ? c.next
+        : c.previous != null && c.current.startMs > t ? c.previous : c.current;
+    }
+    function triviaSequence(seg,t) {
+      let period = triviaPeriod(seg.mode);
+      return seg.sequence + int((t - seg.startMs) / (period));
+    }
+    function triviaNextDay(t) { return t - ((t-21600000)%86400000) + 86400000; }
+    function validTriviaSegment(s) {
+      return s is map && s.keys().hasOnly(['startMs','mode','sequence'])
+        && s.startMs is int && s.startMs >= 1767247200000
+        && s.startMs % 86400000 == 21600000
+        && s.mode in ['daily','twice'] && s.sequence is int && s.sequence >= 0;
+    }
+    function validTriviaConfig(d) {
+      let old = triviaConfig();
+      let now = request.time.toMillis();
+      let current = triviaSegment(old,now);
+      let previous = old.next != null && old.next.startMs <= now ? old.current : old.previous;
+      return d.keys().hasOnly(['previous','current','next','updatedAt'])
+        && d.current == current && d.previous == previous && d.updatedAt == request.time
+        && (d.next == null || (validTriviaSegment(d.next)
+          && d.next.mode != current.mode && d.next.startMs == triviaNextDay(now)
+          && d.next.sequence == triviaSequence(current,d.next.startMs)));
+    }
+    match /triviaSettings/main {
+      allow get: if featureOn('trivia') && (approved());
+      allow create, update: if featureOn('trivia') && (permitted('engagement') && validTriviaConfig(request.resource.data));
+    }
+    function triviaEnabled() {
+      return featureOn('trivia');
+    }
+    function triviaRoundPath(id) { return /databases/$(database)/documents/triviaRounds/$(id); }
+    function triviaOverridePath(id) { return /databases/$(database)/documents/triviaOverrides/$(id); }
+    function triviaBallotPath(id,uid) { return /databases/$(database)/documents/triviaRounds/$(id)/answers/$(uid); }
+    function triviaWindow(id,d) {
+      let s = triviaSegment(triviaConfig(),d.startMs);
+      let period = triviaPeriod(s.mode);
+      return d.startMs is int && d.endMs is int && id == string(d.startMs)
+        && d.startMs >= s.startMs && d.startMs % period == 21600000
+        && d.endMs == d.startMs + period;
+    }
+    function triviaIsCurrent(id,d) {
+      return triviaWindow(id,d) && d.startMs <= request.time.toMillis() && request.time.toMillis() < d.endMs;
+    }
+    function triviaExpectedKey(id,d) {
+      let path = triviaOverridePath(id);
+      let seg = triviaSegment(triviaConfig(),d.startMs);
+      let seq = triviaSequence(seg,d.startMs);
+      return exists(path) && get(path).data.endMs == d.endMs ? get(path).data.revision : 'bank:' + string(seq%750);
+    }
+    match /triviaOverrides/{id} {
+      function editableRound(d) {
+        return triviaWindow(id,d) && request.time.toMillis() < d.endMs
+          && d.startMs <= request.time.toMillis() + 86400000
+          && !exists(triviaRoundPath(id));
+      }
+      allow get: if featureOn('trivia') && (approved());
+      allow create, update: if featureOn('trivia') && (permitted('engagement') && editableRound(request.resource.data)
+        && request.resource.data.keys().hasOnly(['question','options','correct','reference','startMs','endMs','revision','updatedAt','createdBy'])
+        && triviaQuestion(request.resource.data) && request.resource.data.revision is string
+        && request.resource.data.revision.matches('^[a-f0-9-]{36}$')
+        && (resource == null || request.resource.data.revision != resource.data.revision)
+        && request.resource.data.updatedAt == request.time && request.resource.data.createdBy == request.auth.uid);
+      // Managers may remove an unused override even if a frequency change
+      // invalidated its old end time; answered rounds are immutable.
+      allow delete: if featureOn('trivia') && (permitted('engagement') && !exists(triviaRoundPath(id))
+        && request.time.toMillis() < resource.data.endMs);
+    }
+    function validTriviaChoice(c) { return c in ['a','b','c','d']; }
+    function triviaCountDelta(k,b,a,choice) {
+      return a.get(k,-1) is int && a.get(k,-1) >= 0 && a.get(k,-1) == b.get(k,0) + (choice == k ? 1 : 0);
+    }
+    function validTriviaCount(b,a,choice) {
+      return a is map && a.keys().hasOnly(['a','b','c','d']) && validTriviaChoice(choice)
+        && triviaCountDelta('a',b,a,choice) && triviaCountDelta('b',b,a,choice)
+        && triviaCountDelta('c',b,a,choice) && triviaCountDelta('d',b,a,choice);
+    }
+    match /triviaRounds/{id} {
+      function correctNewBallot(before) {
+        let p = triviaBallotPath(id,request.auth.uid);
+        return !exists(p) && existsAfter(p)
+          && validTriviaCount(before,request.resource.data.counts,getAfter(p).data.choice);
+      }
+      allow read: if featureOn('trivia') && (approved());
+      allow create: if featureOn('trivia') && (approved() && triviaEnabled() && triviaIsCurrent(id,request.resource.data)
+        && request.resource.data.keys().hasOnly(['startMs','endMs','questionKey','counts','updatedAt'])
+        && request.resource.data.questionKey == triviaExpectedKey(id,request.resource.data)
+        && request.resource.data.updatedAt == request.time && correctNewBallot({}));
+      allow update: if featureOn('trivia') && (approved() && triviaEnabled() && triviaIsCurrent(id,resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['counts','updatedAt'])
+        && request.resource.data.updatedAt == request.time && correctNewBallot(resource.data.counts));
+      match /answers/{uid} {
+        function parentVote() {
+          let p = triviaRoundPath(id);
+          let before = exists(p) ? get(p).data.counts : {};
+          let after = getAfter(p).data;
+          return after.updatedAt == request.time && triviaIsCurrent(id,after)
+            && validTriviaCount(before,after.counts,request.resource.data.choice);
+        }
+        allow get: if featureOn('trivia') && (approved() && request.auth.uid == uid);
+        allow create: if featureOn('trivia') && (approved() && triviaEnabled() && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['choice','createdAt'])
+          && validTriviaChoice(request.resource.data.choice) && request.resource.data.createdAt == request.time
+          && parentVote());
+      }
     }
     match /{document=**} { allow read, write: if false; }
   }

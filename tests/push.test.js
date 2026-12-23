@@ -1,3 +1,4 @@
+import {DEFAULT_FEATURES} from '../src/features.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync} from 'node:crypto';
@@ -44,6 +45,7 @@ test('mock end-to-end: authorized sender skips pending devices, honors opt-outs,
  const opted='a'.repeat(30),pending='b'.repeat(30),disabled='c'.repeat(30);
  globalThis.fetch=async (input,options={})=>{
   const url=String(input);
+  if(url.endsWith('/siteSettings/features'))return response({fields:Object.fromEntries(Object.keys(DEFAULT_FEATURES).map(k=>[k,{booleanValue:true}]))});
   if(url.endsWith('/users/admin'))return response(user('admin'));
   if(url.includes('oauth2.googleapis.com/token'))return response({access_token:'fake-oauth',expires_in:3600});
   if(url.includes('/pushDevices?')){assert.equal(options.headers.Authorization,'Bearer '+authToken);return response({documents:[device('member',opted),device('pending',pending),device('disabled',disabled,{event:false})],nextPageToken:'next-page'});}
@@ -65,6 +67,7 @@ test('delegated broadcast requires explicit permission and a restricted schedule
  const old=globalThis.fetch,sends=[];let permitted=false;
  globalThis.fetch=async(url,options={})=>{
   url=String(url);
+  if(url.endsWith('/siteSettings/features'))return response({fields:Object.fromEntries(Object.keys(DEFAULT_FEATURES).map(k=>[k,{booleanValue:true}]))});
   if(url.endsWith('/users/admin'))return response({fields:{...user('member').fields,permissions:{mapValue:{fields:{notifications:{booleanValue:permitted}}}}}});
   if(url.includes('accounts:signInWithPassword'))return response({idToken:'restricted-token',localId:'scheduler'});
   if(url.endsWith('/users/scheduler'))return response(user('scheduler'));

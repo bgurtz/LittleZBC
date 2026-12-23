@@ -4,7 +4,6 @@ import {mealPlan,mealItemPayload,mealPledgeTotal} from '../src/fellowship.js';
 import {videoLink,textVideoLinks,videoDimensions,videoKeyValid,validateVideoLink,MAX_VIDEO_BYTES} from '../src/video.js';
 import {onRequest,videoHeaderValid,rangeFor,referenceState} from '../functions/api/video.js';
 import {validateMessage,fcmMessage} from '../functions/api/push.js';
-import {cleanup} from '../video-cleanup/worker.js';
 const now=Date.parse('2026-12-22T15:00:00Z'),meal={title:'Sunday lunch',date:'2026-12-27',start:'12:00',end:'13:00',setup:2,setupStart:'11:00',cleanup:3,cleanupEnd:'14:00',location:'Church',description:'Everyone is welcome'};
 test('meal produces one canonical RSVP event and two ordinary volunteer shifts without duplicated times',()=>{
  const p=mealPlan(meal,now);assert.equal(p.event.fellowship,true);assert.equal(p.event.rsvpEnabled,true);assert.equal(p.event.rsvpCloseAt[meal.date].toISOString(),'2026-12-27T19:00:00.000Z');assert.deepEqual(p.shifts.map(s=>[s.capacity,s.start,s.end]),[[2,'11:00','12:00'],[3,'13:00','14:00']]);assert.equal(mealPlan({...meal,setup:0,cleanup:0},now).shifts.length,0);assert.throws(()=>mealPlan({...meal,setupStart:'12:30'},now));assert.throws(()=>mealPlan({...meal,cleanup:41},now));assert.throws(()=>mealPlan({...meal,date:'2026-12-21'},now));
@@ -37,31 +36,12 @@ test('public video must be referenced by live content; expiration preserves only
  expiration='2026-12-21';preserve=true;assert.deepEqual(await referenceState(project,key,now,fetcher),{referenced:true,active:false,preserve:true});
  attached='';assert.deepEqual(await referenceState(project,key,now,fetcher),{referenced:false,active:false,preserve:false});
 });
-test('R2 upload endpoint requires approved staff, enabled config, size limit and allowed kind',async()=>{
- let role='member',allowed=false,enabled=true,stored=0,bytes=0;
- const env={FIREBASE_PROJECT_ID:project,VIDEO_BUCKET:{list:async()=>({objects:bytes?[{size:bytes}]:[],truncated:false}),put:async(k,b)=>{assert.match(k,/^announcement\/abc\//);stored+=b.length;}}};
- const old=globalThis.fetch;globalThis.fetch=async(u,opts)=>String(u).endsWith('/users/staff')?resp({role:str(role),status:str('approved'),permissions:{mapValue:{fields:{announcements:bool(allowed)}}}}):resp({videoUploadsEnabled:bool(enabled)});
- const make=(kind='announcement',body=new Uint8Array([0,0,0,20,102,116,121,112,0,0,0,0]),headers={})=>new Request('https://test.example/api/video?kind='+kind+'&id=abc',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'video/mp4',...headers},body});
- try{
-  assert.equal((await onRequest({request:make(),env:{}})).status,503);
-  assert.equal((await onRequest({request:make(),env})).status,403);
-  allowed=true;assert.equal((await onRequest({request:make('special'),env})).status,403);assert.equal((await onRequest({request:make('community'),env})).status,400);
-  enabled=false;assert.equal((await onRequest({request:make(),env})).status,403);enabled=true;
-  assert.equal((await onRequest({request:make('announcement',undefined,{'Content-Length':String(MAX_VIDEO_BYTES+1)}),env})).status,413);
-  assert.equal((await onRequest({request:make('announcement',new Uint8Array(12)),env})).status,415);
-  bytes=8_000_000_000;assert.equal((await onRequest({request:make(),env})).status,409);bytes=0;
-  const r=await onRequest({request:make(),env});assert.equal(r.status,201);assert.ok(videoKeyValid((await r.json()).key));assert.equal(stored,12);
- }finally{globalThis.fetch=old;}
-});
-test('cleanup deletes only confirmed expired or unattached files, preserves active and explicitly kept files',async()=>{
- const ids=['expired','keep','active','removed','error','new'];const make=id=>'announcement/'+id+'/00000000-0000-4000-8000-000000000000.mp4';const deleted=[];
- const env={FIREBASE_PROJECT_ID:project,VIDEO_BUCKET:{get:async()=>null,list:async()=>({objects:ids.map(id=>({key:make(id),uploaded:new Date(now-(id==='new'?1000:2*86400000))})),truncated:false}),delete:async(k)=>deleted.push(k)}};
- const old=globalThis.fetch;globalThis.fetch=async(u)=>{const id=String(u).split('/').at(-1);if(id==='error')return resp({},503);if(id==='removed')return resp({},404);return resp({videoKey:str(make(id)),expirationDate:str(id==='active'?'2026-12-23':'2026-12-20'),preserveVideo:bool(id==='keep')});};
- try{assert.equal((await cleanup(env,now)).deleted,2);assert.deepEqual(deleted.filter(k=>k!=='_cleanup_cursor'),[make('expired'),make('removed')]);}finally{globalThis.fetch=old;}
-});
-test('public playback serves a requested byte range only when its exact parent is active',async()=>{
- const old=globalThis.fetch;let active=true,gets=0;globalThis.fetch=async()=>resp({videoKey:str(active?key:'other'),expirationDate:str('2099-01-01')});
- const env={FIREBASE_PROJECT_ID:project,VIDEO_BUCKET:{head:async()=>({size:12}),get:async(k,opts)=>{gets++;assert.equal(k,key);assert.deepEqual(opts.range,{offset:2,length:4});return {body:new Uint8Array([1,2,3,4])};}}};
- const request=new Request('https://test.example/api/video?key='+encodeURIComponent(key),{headers:{Range:'bytes=2-5'}});
- try{const r=await onRequest({request,env});assert.equal(r.status,206);assert.equal(r.headers.get('Content-Range'),'bytes 2-5/12');assert.deepEqual([...new Uint8Array(await r.arrayBuffer())],[1,2,3,4]);active=false;assert.equal((await onRequest({request,env})).status,404);assert.equal(gets,1);}finally{globalThis.fetch=old;}
+test('v3.0 disables R2 uploads and playback even if a legacy binding is configured',async()=>{
+ let touched=0;const env={FIREBASE_PROJECT_ID:project,VIDEO_BUCKET:new Proxy({},{get(){touched++;throw Error('Do not access R2');}})};
+ const status=await onRequest({request:new Request('https://test.example/api/video?status'),env});
+ assert.deepEqual(await status.json(),{configured:false});
+ for(const request of [new Request('https://test.example/api/video?kind=announcement&id=abc',{method:'POST',body:'legacy upload'}),new Request('https://test.example/api/video?key='+encodeURIComponent(key)),new Request('https://test.example/api/video?key='+encodeURIComponent(key),{method:'HEAD'})]){
+  assert.equal((await onRequest({request,env})).status,403);
+ }
+ assert.equal(touched,0);
 });
